@@ -77,7 +77,7 @@ export interface FileRecord {
   path: string;
   size: number;
   mode: number;
-  /** Index of this file's first record in the version table. */
+  /** Index of this file's first record in the version table (v1 only). */
   base: number;
   /** Number of chunks. */
   count: number;
@@ -88,6 +88,12 @@ export interface FileRecord {
   spans: number[];
   /** Digest of each 64-chunk table group (hex). */
   groupHashes: string[];
+  /**
+   * v2-only: deterministic id of this file's private index pair
+   * (`indexes/<version>/files/<fileKey>.hdr|.tab`). For v1 records the global
+   * `manifests/<version>.tab` is used and this is absent.
+   */
+  fileKey?: string;
 }
 
 export interface Manifest {
@@ -117,6 +123,8 @@ export interface VersionInfo {
   createdAt: string;
   fileCount: number;
   totalBytes: number;
+  /** 1 = legacy fat manifest + global table; 2 = per-file indexed layout. */
+  indexFormat: 1 | 2;
 }
 
 export interface ByteAccounting {
@@ -397,6 +405,7 @@ export class Repository {
     for (const p of [
       'data',
       'manifests',
+      'indexes',
       'state/committed',
       'state/leases',
       'state/locks',
@@ -418,6 +427,34 @@ export class Repository {
   }
   tableObjectPath(version: string): string {
     return join(this.root, 'manifests', `${version}.tab`);
+  }
+  // -- v2 per-file indexed layout ----------------------------------------
+  //
+  //   indexes/<version>/root.json                 small checksummed root
+  //   indexes/<version>/paths/p<shard>.shard      checksummed path shards
+  //   indexes/<version>/files/<fileKey>.hdr       checksummed per-file header
+  //   indexes/<version>/files/<fileKey>.tab        per-file 20-byte records
+  //
+  // Everything under indexes/<version>/ belongs to exactly one version and is
+  // removed whole when that version is collected.
+
+  indexesRoot(): string {
+    return join(this.root, 'indexes');
+  }
+  versionIndexDir(version: string): string {
+    return join(this.indexesRoot(), version);
+  }
+  versionRootPath(version: string): string {
+    return join(this.versionIndexDir(version), 'root.json');
+  }
+  pathShardPath(version: string, shardFile: string): string {
+    return join(this.versionIndexDir(version), 'paths', shardFile);
+  }
+  fileHeaderPath(version: string, fileKey: string): string {
+    return join(this.versionIndexDir(version), 'files', `${fileKey}.hdr`);
+  }
+  fileTablePath(version: string, fileKey: string): string {
+    return join(this.versionIndexDir(version), 'files', `${fileKey}.tab`);
   }
   commitMarkerPath(version: string): string {
     return join(this.root, 'state', 'committed', version);
@@ -493,14 +530,39 @@ export class Repository {
   }
 
   listVersionInfo(): VersionInfo[] {
-    return this.listVersions().map((version) => {
+    return this.listVersions().map((version) => this.versionInfo(version));
+  }
+
+  /**
+   * Cheap per-version summary. For v1 the checksummed manifest is read; for v2
+   * only the small version root is touched (never the 20k per-file headers).
+   */
+  versionInfo(version: string): VersionInfo {
+    if (existsSync(this.manifestObjectPath(version))) {
       const m = this.readManifest(version);
       return {
         version,
         createdAt: m.createdAt,
         fileCount: m.files.length,
         totalBytes: m.files.reduce((a, f) => a + f.size, 0),
+        indexFormat: 1,
       };
+    }
+    if (existsSync(this.versionRootPath(version))) {
+      // Lazy require: indexv2 depends on this module's types/helpers.
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { readV2Root } = require('./indexv2') as typeof import('./indexv2');
+      const r = readV2Root(this, version);
+      return {
+        version,
+        createdAt: r.createdAt,
+        fileCount: r.body.fileCount,
+        totalBytes: r.body.totalBytes,
+        indexFormat: 2,
+      };
+    }
+    throw new CorruptMetadataError(`version ${version} has neither manifest nor v2 index`, {
+      version,
     });
   }
 
@@ -550,8 +612,9 @@ export class Repository {
 
   /**
    * Read a byte range of the version table belonging to chunk indices
-   * [startIndex, endIndex) and verify the digest of every group it touches.
-   * Only the requested slice is read from disk.
+   * [startIndex, endIndex) (file-relative) and verify the digest of every
+   * group it touches. Only the requested slices are read from disk. This is
+   * the v1 path: the table is version-global and the file starts at `base`.
    */
   readTableSlice(
     manifest: Manifest,
@@ -560,6 +623,31 @@ export class Repository {
     endChunk: number,
     requestedPath: string,
   ): ChunkRef[] {
+    return this.readSliceFromTable(
+      this.tableObjectPath(manifest.version),
+      manifest.version,
+      file,
+      startChunk,
+      endChunk,
+      requestedPath,
+      file.base,
+    );
+  }
+
+  /**
+   * Generic group-window reader over any flat 20-byte record table.
+   * `tableBaseChunk` is the file's first chunk's record index inside that
+   * table: v1's global table uses `file.base`; a v2 per-file table uses 0.
+   */
+  readSliceFromTable(
+    tablePath: string,
+    version: string,
+    file: FileRecord,
+    startChunk: number,
+    endChunk: number,
+    requestedPath: string,
+    tableBaseChunk: number,
+  ): ChunkRef[] {
     if (startChunk < 0 || endChunk > file.count || endChunk <= startChunk) {
       throw new RepoError('INTERNAL', 'invalid table slice');
     }
@@ -567,21 +655,23 @@ export class Repository {
     const firstGroup = Math.floor(startChunk / GROUP_STRIDE);
     const lastGroup = Math.floor((endChunk - 1) / GROUP_STRIDE);
     for (let g = firstGroup; g <= lastGroup; g++) {
-      const group = this.readTableGroup(manifest, file, g, requestedPath);
+      const group = this.readGroupFromTable(tablePath, version, file, g, requestedPath, tableBaseChunk);
       for (let j = 0; j < group.length; j++) {
-        const globalIndex = g * GROUP_STRIDE + j;
-        if (globalIndex >= startChunk && globalIndex < endChunk) out.push(group[j]!);
+        const fileIndex = g * GROUP_STRIDE + j;
+        if (fileIndex >= startChunk && fileIndex < endChunk) out.push(group[j]!);
       }
     }
     return out;
   }
 
-  /** Load and verify one table group (≤ 64 records) for a file. */
-  readTableGroup(
-    manifest: Manifest,
+  /** Load and verify one table group (≤ 64 records) from an arbitrary table. */
+  readGroupFromTable(
+    tablePath: string,
+    version: string,
     file: FileRecord,
     group: number,
     requestedPath: string,
+    tableBaseChunk: number,
   ): ChunkRef[] {
     const groupCount = file.groupHashes.length;
     if (group < 0 || group >= groupCount) {
@@ -589,17 +679,16 @@ export class Repository {
     }
     const firstChunk = group * GROUP_STRIDE;
     const count = Math.min(GROUP_STRIDE, file.count - firstChunk);
-    const offset = (file.base + firstChunk) * RECORD_SIZE;
+    const offset = (tableBaseChunk + firstChunk) * RECORD_SIZE;
     const length = count * RECORD_SIZE;
-    const path = this.tableObjectPath(manifest.version);
     let buf: Buffer;
     try {
-      buf = readFileRange(path, offset, length);
+      buf = readFileRange(tablePath, offset, length);
     } catch {
       throw new RepoError(
         'CORRUPT',
-        `segment table for version ${manifest.version} is unreadable`,
-        { version: manifest.version, path: requestedPath, table: path },
+        `segment table group ${group} of version ${version} is unreadable`,
+        { version, path: requestedPath, table: tablePath, group },
       );
     }
     accountPayloadRead(buf.length);
@@ -607,11 +696,11 @@ export class Repository {
     if (actual !== file.groupHashes[group]) {
       throw new RepoError(
         'CORRUPT',
-        `segment table group ${group} of version ${manifest.version} failed its digest check`,
+        `segment table group ${group} of version ${version} failed its digest check`,
         {
-          version: manifest.version,
+          version,
           path: requestedPath,
-          table: path,
+          table: tablePath,
           group,
           expected: file.groupHashes[group],
           actual,
@@ -625,38 +714,73 @@ export class Repository {
     if (file.spans[group + 1]! - file.spans[group]! !== sum) {
       throw new RepoError(
         'CORRUPT',
-        `segment table group ${group} of version ${manifest.version} is inconsistent with the manifest`,
-        { version: manifest.version, path: requestedPath },
+        `segment table group ${group} of version ${version} is inconsistent with its index`,
+        { version, path: requestedPath },
       );
     }
     return refs;
   }
 
+  /** v1 wrapper: one group of the version-global table. */
+  readTableGroup(
+    manifest: Manifest,
+    file: FileRecord,
+    group: number,
+    requestedPath: string,
+  ): ChunkRef[] {
+    return this.readGroupFromTable(
+      this.tableObjectPath(manifest.version),
+      manifest.version,
+      file,
+      group,
+      requestedPath,
+      file.base,
+    );
+  }
+
   /**
    * Decode the complete chunk list of one file, verifying every table group
-   * and that the lengths add up to the recorded size.
+   * and that the lengths add up to the recorded size. Works for both the v1
+   * global table and a v2 per-file table.
    */
-  readAllChunks(manifest: Manifest, file: FileRecord): ChunkRef[] {
+  readAllFromTable(
+    tablePath: string,
+    version: string,
+    file: FileRecord,
+    requestedPath: string,
+    tableBaseChunk: number,
+  ): ChunkRef[] {
     const out: ChunkRef[] = [];
     for (let g = 0; g < file.groupHashes.length; g++) {
-      const group = this.readTableGroup(manifest, file, g, file.path);
+      const group = this.readGroupFromTable(tablePath, version, file, g, requestedPath, tableBaseChunk);
       for (const r of group) out.push(r);
     }
     if (out.length !== file.count) {
       throw new CorruptMetadataError(
-        `version ${manifest.version} table has ${out.length} chunks for ${file.path}, expected ${file.count}`,
-        { version: manifest.version, path: file.path },
+        `version ${version} table has ${out.length} chunks for ${file.path}, expected ${file.count}`,
+        { version, path: file.path },
       );
     }
     let total = 0;
     for (const r of out) total += r.length;
     if (total !== file.size) {
       throw new CorruptMetadataError(
-        `version ${manifest.version} chunk lengths for ${file.path} sum to ${total}, file size is ${file.size}`,
-        { version: manifest.version, path: file.path, expected: file.size, actual: total },
+        `version ${version} chunk lengths for ${file.path} sum to ${total}, file size is ${file.size}`,
+        { version, path: file.path, expected: file.size, actual: total },
       );
     }
     return out;
+  }
+
+  /** Decode the complete chunk list of one v1 file from the global table. */
+  readAllChunks(manifest: Manifest, file: FileRecord): ChunkRef[] {
+    return this.readAllFromTable(
+      this.tableObjectPath(manifest.version),
+      manifest.version,
+      file,
+      file.path,
+      file.base,
+    );
   }
 
   // -- reachability / GC --------------------------------------------------
@@ -664,10 +788,13 @@ export class Repository {
   /** Segment ids referenced by every committed, not-yet-deleted version. */
   reachableSegments(): Set<string> {
     const reachable = new Set<string>();
+    // Lazy require to avoid a load-time cycle with version-index/indexv2.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { openVersionIndex } = require('./version-index') as typeof import('./version-index');
     for (const version of this.listVersions()) {
-      const m = this.readManifest(version);
-      for (const f of m.files) {
-        for (const ref of this.readAllChunks(m, f)) reachable.add(ref.id);
+      const index = openVersionIndex(this, version);
+      for (const f of index.records()) {
+        for (const ref of index.allChunks(f)) reachable.add(ref.id);
       }
     }
     return reachable;

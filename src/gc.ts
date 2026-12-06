@@ -26,7 +26,7 @@
 
 import { readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { Repository } from './repository';
+import { Repository, isVersionName } from './repository';
 import { acquireLock, fsyncDir, processToken } from './fsutil';
 import { LOCK_WAIT_MS, COLLECTOR_LOCK, WRITER_LOCK } from './constants';
 
@@ -51,8 +51,43 @@ export function deleteVersion(repo: Repository, version: string): boolean {
 export interface CollectResult {
   removedSegments: number;
   removedBytes: number;
+  /** v1 metadata files removed (<version>.mft / <version>.tab). */
   removedManifests: number;
   removedStaging: number;
+  /** v2 version-index directories removed (indexes/<version>/). */
+  removedIndexVersions: number;
+  /** Files inside those v2 index directories. */
+  removedIndexFiles: number;
+  /** Persistent bytes freed by removing v2 index metadata. */
+  removedIndexBytes: number;
+}
+
+/** Recursive file count + byte total of a directory (best effort). */
+function dirFileStats(dir: string): { files: number; bytes: number } {
+  let files = 0;
+  let bytes = 0;
+  const walk = (d: string): void => {
+    let entries;
+    try {
+      entries = readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.isFile()) {
+        files++;
+        try {
+          bytes += statSync(p).size;
+        } catch {
+          /* vanished */
+        }
+      }
+    }
+  };
+  walk(dir);
+  return { files, bytes };
 }
 
 export function collectGarbage(repo: Repository): CollectResult {
@@ -106,6 +141,32 @@ export function collectGarbage(repo: Repository): CollectResult {
     }
     if (removedManifests > 0) fsyncDir(metaDir);
 
+    // Remove whole v2 per-file index trees of uncommitted versions. Each
+    // indexes/<version>/ tree is private to that version, so deleting it
+    // reclaims only that version's metadata; shared content segments are
+    // governed by the reachability sweep above.
+    let removedIndexVersions = 0;
+    let removedIndexFiles = 0;
+    let removedIndexBytes = 0;
+    const indexRoot = repo.indexesRoot();
+    for (const name of readdirSyncSafe(indexRoot)) {
+      if (!isVersionName(name) || committed.has(name)) continue;
+      const dir = join(indexRoot, name);
+      let st;
+      try {
+        st = statSync(dir);
+      } catch {
+        continue;
+      }
+      if (!st.isDirectory()) continue;
+      const stats = dirFileStats(dir);
+      rmSync(dir, { recursive: true, force: true });
+      removedIndexVersions++;
+      removedIndexFiles += stats.files;
+      removedIndexBytes += stats.bytes;
+    }
+    if (removedIndexVersions > 0) fsyncDir(indexRoot);
+
     // Purge private staging from killed saves (writer lock held: no live one).
     let removedStaging = 0;
     for (const name of readdirSyncSafe(join(repo.root, 'tmp'))) {
@@ -120,7 +181,15 @@ export function collectGarbage(repo: Repository): CollectResult {
       rmSync(join(repo.root, 'state', 'leases', name), { force: true });
     }
 
-    return { removedSegments, removedBytes, removedManifests, removedStaging };
+    return {
+      removedSegments,
+      removedBytes,
+      removedManifests,
+      removedStaging,
+      removedIndexVersions,
+      removedIndexFiles,
+      removedIndexBytes,
+    };
   } finally {
     collector.release();
     writer.release();

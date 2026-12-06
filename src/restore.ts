@@ -3,16 +3,22 @@
  *
  * Restore assembles a target file from its chunks. Every segment is verified
  * before its bytes are handed over, and the assembled length is checked
- * against the manifest. If any required object fails, the whole restore
- * aborts: nothing is reported as a successful restore and, on a fresh target,
- * no partial tree is left behind (files are assembled and verified before the
+ * against the index. If any required object fails, the whole restore aborts:
+ * nothing is reported as a successful restore and, on a fresh target, no
+ * partial tree is left behind (files are assembled and verified before the
  * first write).
  *
- * Range reads serve a byte range from one file of one version. Only the
- * segments covering that range are loaded. To find them we fetch the ~1.5 KiB
- * manifest, a sparse span map, and only the 1.3 KiB table groups the range
- * touches, verifying each group digest. A damaged segment is never delivered;
- * ranges in other segments remain independently readable.
+ * Range reads serve a byte range from one file of one version. The index
+ * generation decides how location works:
+ *  - v1 loads the checksummed manifest (all file rows) and the one/two global
+ *    table groups covering the range;
+ *  - v2 reads only the small version root, the single path shard routing the
+ *    requested path, that file's checksummed header and the one/two per-file
+ *    table groups covering the range.
+ * In both cases only the segments covering the range are loaded and every
+ * fetched metadata group and segment is digest-verified. A damaged segment or
+ * a file-private index is never delivered; ranges in other files remain
+ * independently readable.
  *
  * Verification is eager: a segment's 128-bit BLAKE2 digest is recomputed over
  * the bytes we are about to return. A restore/read that reports success has
@@ -31,8 +37,12 @@ import {
 } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { Repository } from './repository';
-import type { FileRecord, Manifest } from './repository';
+import type { FileRecord } from './repository';
 import { RepoError } from './errors';
+import { normalizeRepoPath } from './pathutil';
+import { openVersionIndex } from './version-index';
+import type { VersionIndex } from './version-index';
+import type { Manifest } from './repository';
 
 export interface RestoreResult {
   version: string;
@@ -41,6 +51,7 @@ export interface RestoreResult {
   totalBytes: number;
   /** Chunks whose bytes were re-verified during restore. */
   verifiedSegments: number;
+  indexFormat: 1 | 2;
 }
 
 export interface RangeResult {
@@ -50,23 +61,7 @@ export interface RangeResult {
   length: number;
   data: Buffer;
   verifiedSegments: number;
-}
-
-/** Look up one file record by repository-relative path. */
-export function findFile(manifest: Manifest, filePath: string): FileRecord {
-  const clean = normalizePath(filePath);
-  const entry = manifest.files.find((f) => f.path === clean);
-  if (!entry) {
-    throw new RepoError('NOT_FOUND', `path not found in version ${manifest.version}: ${clean}`, {
-      version: manifest.version,
-      path: clean,
-    });
-  }
-  return entry;
-}
-
-function normalizePath(p: string): string {
-  return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  indexFormat: 1 | 2;
 }
 
 /** Reject target paths that escape the destination directory. */
@@ -76,6 +71,23 @@ function safeJoin(root: string, rel: string): string {
     throw new RepoError('USAGE', `refusing to write outside target directory: ${rel}`);
   }
   return abs;
+}
+
+/**
+ * Look up one file record by repository-relative path in a v1 manifest.
+ * Retained as the original public helper; the unified `VersionIndex.resolve`
+ * is the generation-dispatched equivalent used by the CLI.
+ */
+export function findFile(manifest: Manifest, filePath: string): FileRecord {
+  const clean = normalizeRepoPath(filePath);
+  const entry = manifest.files.find((f) => f.path === clean);
+  if (!entry) {
+    throw new RepoError('NOT_FOUND', `path not found in version ${manifest.version}: ${clean}`, {
+      version: manifest.version,
+      path: clean,
+    });
+  }
+  return entry;
 }
 
 /**
@@ -91,11 +103,11 @@ export function restoreFile(
   version: string,
   filePath: string,
   targetFile: string,
-): { version: string; path: string; bytes: number; verifiedSegments: number } {
-  const manifest = requireCommitted(repo, version);
-  const entry = findFile(manifest, filePath);
+): { version: string; path: string; bytes: number; verifiedSegments: number; indexFormat: 1 | 2 } {
+  const index = requireCommitted(repo, version);
+  const entry = index.resolve(filePath);
   let verifiedSegments = 0;
-  const data = assembleFile(repo, manifest, entry, () => verifiedSegments++);
+  const data = assembleFile(repo, index, entry, () => verifiedSegments++);
   const dest = resolve(targetFile);
   mkdirSync(dirname(dest), { recursive: true });
   const tmp = `${dest}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
@@ -111,15 +123,21 @@ export function restoreFile(
   } catch {
     /* permissions are advisory */
   }
-  return { version, path: entry.path, bytes: data.length, verifiedSegments };
+  return {
+    version,
+    path: entry.path,
+    bytes: data.length,
+    verifiedSegments,
+    indexFormat: index.indexFormat,
+  };
 }
 
-/** Reverse-check that a committed version exists before reading its files. */
-function requireCommitted(repo: Repository, version: string): Manifest {
+/** Reverse-check that a committed version exists before reading its index. */
+function requireCommitted(repo: Repository, version: string): VersionIndex {
   if (!repo.listVersions().includes(version)) {
     throw new RepoError('NOT_FOUND', `version not found: ${version}`, { version });
   }
-  return repo.readManifest(version);
+  return openVersionIndex(repo, version);
 }
 
 /**
@@ -132,7 +150,7 @@ export function restoreVersion(
   targetDir: string,
   opts: { overwrite?: boolean } = {},
 ): RestoreResult {
-  const manifest = requireCommitted(repo, version);
+  const index = requireCommitted(repo, version);
   const root = resolve(targetDir);
   if (existsSync(root)) {
     if (!lstatSync(root).isDirectory()) {
@@ -149,8 +167,8 @@ export function restoreVersion(
   // version never leaves a partial tree behind on a fresh target.
   let verifiedSegments = 0;
   const assembled: Array<{ entry: FileRecord; data: Buffer }> = [];
-  for (const entry of manifest.files) {
-    const data = assembleFile(repo, manifest, entry, () => verifiedSegments++);
+  for (const entry of index.records()) {
+    const data = assembleFile(repo, index, entry, () => verifiedSegments++);
     assembled.push({ entry, data });
   }
 
@@ -170,20 +188,21 @@ export function restoreVersion(
   return {
     version,
     targetDir: root,
-    fileCount: manifest.files.length,
+    fileCount: assembled.length,
     totalBytes,
     verifiedSegments,
+    indexFormat: index.indexFormat,
   };
 }
 
 /** Assemble one file's bytes, verifying each chunk before delivering it. */
 export function assembleFile(
   repo: Repository,
-  manifest: Manifest,
+  index: VersionIndex,
   entry: FileRecord,
   onVerified?: (id: string) => void,
 ): Buffer {
-  const refs = repo.readAllChunks(manifest, entry);
+  const refs = index.allChunks(entry);
   const parts: Buffer[] = [];
   let assembled = 0;
   for (const ref of refs) {
@@ -191,7 +210,7 @@ export function assembleFile(
     try {
       data = repo.readSegment(ref.id, ref.length);
     } catch (e) {
-      throw annotateSegmentError(e, manifest.version, entry.path, ref.id);
+      throw annotateSegmentError(e, index.version, entry.path, ref.id);
     }
     if (onVerified) onVerified(ref.id);
     parts.push(data);
@@ -201,8 +220,8 @@ export function assembleFile(
   if (out.length !== entry.size) {
     throw new RepoError(
       'CORRUPT',
-      `file ${entry.path} in ${manifest.version} restored with ${out.length} bytes, manifest says ${entry.size}`,
-      { version: manifest.version, path: entry.path, expected: entry.size, actual: out.length },
+      `file ${entry.path} in ${index.version} restored with ${out.length} bytes, index says ${entry.size}`,
+      { version: index.version, path: entry.path, expected: entry.size, actual: out.length },
     );
   }
   return out;
@@ -245,8 +264,9 @@ function chunkWindow(entry: FileRecord, offset: number, length: number): { start
  * The returned bytes are exactly the requested range; every segment touched
  * is verified. Segments outside the range are never read.
  *
- * The read budget is accounted in repository.ts: manifest bytes, table group
- * bytes and segment bytes each pass through accountPayloadRead.
+ * The read budget is accounted in repository/indexv2: FORMAT, version root,
+ * path shard, file header, table group slices and segment bytes each pass
+ * through accountPayloadRead.
  */
 export function readRange(
   repo: Repository,
@@ -261,8 +281,23 @@ export function readRange(
   if (offset < 0 || length < 0) {
     throw new RepoError('INVALID_RANGE', `offset and length must be non-negative`);
   }
-  const manifest = requireCommitted(repo, version);
-  const entry = findFile(manifest, filePath);
+  const requestedPath = normalizeRepoPath(filePath);
+  try {
+    return readRangeOnce(repo, version, requestedPath, offset, length);
+  } catch (e) {
+    throw withRequestContext(e, version, requestedPath);
+  }
+}
+
+function readRangeOnce(
+  repo: Repository,
+  version: string,
+  path: string,
+  offset: number,
+  length: number,
+): RangeResult {
+  const index = requireCommitted(repo, version);
+  const entry = index.resolve(path);
   if (offset + length > entry.size) {
     throw new RepoError(
       'INVALID_RANGE',
@@ -271,11 +306,11 @@ export function readRange(
     );
   }
   if (length === 0) {
-    return { version, path: entry.path, offset, length, data: Buffer.alloc(0), verifiedSegments: 0 };
+    return { version, path: entry.path, offset, length, data: Buffer.alloc(0), verifiedSegments: 0, indexFormat: index.indexFormat };
   }
 
   const { start, end } = chunkWindow(entry, offset, length);
-  const refs = repo.readTableSlice(manifest, entry, start, end, entry.path);
+  const refs = index.slice(entry, start, end, entry.path);
 
   const chunks: Buffer[] = [];
   let verifiedSegments = 0;
@@ -288,7 +323,7 @@ export function readRange(
     const cEnd = pos + ref.length;
     pos = cEnd;
     if (cEnd <= offset || cStart >= offset + length) continue;
-    const data = readSegmentAt(repo, manifest.version, entry.path, ref);
+    const data = readSegmentAt(repo, index.version, entry.path, ref);
     verifiedSegments++;
     const from = Math.max(0, offset - cStart);
     const to = Math.min(data.length, offset + length - cStart);
@@ -309,6 +344,7 @@ export function readRange(
     length,
     data: out,
     verifiedSegments,
+    indexFormat: index.indexFormat,
   };
 }
 
@@ -316,19 +352,36 @@ export function readRange(
 export function verifyVersion(
   repo: Repository,
   version: string,
-): { ok: true; segments: number; bytes: number; files: number } {
-  const manifest = requireCommitted(repo, version);
+): { ok: true; segments: number; bytes: number; files: number; indexFormat: 1 | 2 } {
+  const index = requireCommitted(repo, version);
+  const records = index.records();
   const seen = new Set<string>();
   let bytes = 0;
-  for (const f of manifest.files) {
-    for (const ref of repo.readAllChunks(manifest, f)) {
+  for (const f of records) {
+    for (const ref of index.allChunks(f)) {
       if (seen.has(ref.id)) continue;
       seen.add(ref.id);
       const data = readSegmentAt(repo, version, f.path, ref);
       bytes += data.length;
     }
   }
-  return { ok: true, segments: seen.size, bytes, files: manifest.files.length };
+  return { ok: true, segments: seen.size, bytes, files: records.length, indexFormat: index.indexFormat };
+}
+
+/**
+ * Ensure every failure from a path-addressed request carries the requested
+ * version and path in its machine-readable details, even when the failure
+ * happened while opening a shared root/shard before the file row was known.
+ */
+function withRequestContext(e: unknown, version: string, path: string): unknown {
+  if (e instanceof RepoError) {
+    if (e.details.version !== undefined && e.details.path !== undefined) return e;
+    const details = { ...e.details, version: e.details.version ?? version, path: e.details.path ?? path };
+    const annotated = new RepoError(e.code, e.message, details);
+    annotated.name = e.name;
+    return annotated;
+  }
+  return e;
 }
 
 /**
@@ -368,4 +421,3 @@ function annotateSegmentError(
     cause: e instanceof Error ? e.message : String(e),
   });
 }
-

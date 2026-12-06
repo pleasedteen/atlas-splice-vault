@@ -30,6 +30,10 @@ const USAGE_TEXT = `snapshot-repo <command> [options]
 Commands:
   init   --repo <dir>                        create/verify a repository
   save   --repo <dir> --source <dir>         commit a new version from a directory
+                                             (default index format 2: per-file
+                                             indexes for 20k+ file snapshots;
+                                             --index-format v1 writes the legacy
+                                             manifest+table layout)
   list   --repo <dir>                        list committed versions
   show   --repo <dir> --version <v>          print a version's manifest summary
   restore --repo <dir> --version <v> --target <dir> [--overwrite]
@@ -113,8 +117,19 @@ function main(argv: string[]): number {
     case 'save': {
       const repo = openRepo(opts);
       const source = resolve(need(opts, 'source'));
-      const r = saveSnapshot(repo, source);
-      print({ ok: true, ...r });
+      const fmtOpt = opts['index-format'];
+      let indexFormat: 1 | 2 = 2;
+      if (typeof fmtOpt === 'string') {
+        const norm = fmtOpt.replace(/^v/, '');
+        if (norm !== '1' && norm !== '2') {
+          throw new RepoError('USAGE', `--index-format must be v1/1 (legacy manifest) or v2/2 (per-file indexes), got ${fmtOpt}`);
+        }
+        indexFormat = Number(norm) as 1 | 2;
+      } else if (process.env.SNAPREPO_INDEX_FORMAT === '1' || process.env.SNAPREPO_INDEX_FORMAT === 'v1') {
+        indexFormat = 1;
+      }
+      const r = saveSnapshot(repo, source, { indexFormat });
+      print({ ok: true, indexFormat, ...r });
       return 0;
     }
     case 'list': {
@@ -128,13 +143,14 @@ function main(argv: string[]): number {
       if (!repo.listVersions().includes(version)) {
         throw new RepoError('NOT_FOUND', `version not found: ${version}`, { version });
       }
-      const m = repo.readManifest(version);
-      const files = m.files.map((f) => ({
+      const { openVersionIndex } = require('./version-index') as typeof import('./version-index');
+      const index = openVersionIndex(repo, version);
+      const files = index.entries().map((f) => ({
         path: f.path,
         size: f.size,
         segments: f.count,
       }));
-      print({ ok: true, version: m.version, createdAt: m.createdAt, files });
+      print({ ok: true, version: index.version, createdAt: index.createdAt, indexFormat: index.indexFormat, files });
       return 0;
     }
     case 'restore': {
@@ -169,7 +185,7 @@ function main(argv: string[]): number {
         const out = opts['out'];
         if (typeof out === 'string') {
           writeFileSync(resolve(out), r.data);
-          print({ ok: true, version, path: r.path, offset, length, verifiedSegments: r.verifiedSegments });
+          print({ ok: true, version, path: r.path, offset, length, verifiedSegments: r.verifiedSegments, indexFormat: r.indexFormat });
         } else {
           // Raw bytes to stdout; no JSON wrapper.
           process.stdout.write(r.data);
@@ -178,7 +194,7 @@ function main(argv: string[]): number {
       }
       if (typeof opts['out'] === 'string') {
         writeFileSync(resolve(opts['out']), r.data);
-        print({ ok: true, version, path: r.path, offset, length, verifiedSegments: r.verifiedSegments, bytes: r.data.length });
+        print({ ok: true, version, path: r.path, offset, length, verifiedSegments: r.verifiedSegments, bytes: r.data.length, indexFormat: r.indexFormat });
         return 0;
       }
       print({
@@ -188,6 +204,7 @@ function main(argv: string[]): number {
         offset: r.offset,
         length: r.length,
         verifiedSegments: r.verifiedSegments,
+        indexFormat: r.indexFormat,
         sha256: sha256Hex(r.data),
         base64: r.data.toString('base64'),
       });
