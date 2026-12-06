@@ -1,0 +1,23 @@
+{
+  "name": "snapshot-repo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local content-defined snapshot repository for build artifacts",
+  "type": "commonjs",
+  "main": "dist/src/index.js",
+  "bin": {
+    "snaprepo": "dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "accept": "npm run build && node dist/test/acceptance.js",
+    "test": "npm run accept"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}
