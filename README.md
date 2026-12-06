@@ -25,10 +25,34 @@ database. Node.js ≥ 20 and TypeScript are the only requirements.
 ```sh
 npm install
 npm run accept        # builds, then runs the full fixture suite (one command)
+npm run exchange      # builds, then runs the offline delta-exchange suite
 ```
 
 `npm run accept` finishes in well under 80 seconds on an ordinary machine
 (about 25–30 s here) and prints a numbered PASS/FAIL list plus a summary.
+
+`npm run exchange` is the acceptance command for offline snapshot exchange. It
+builds the same deterministic shift fixture, exports a package from the
+**first adjacent pair** (`v1 → v2`, the pair printed by the main suite), and
+drives every exchange requirement through fresh OS processes:
+
+- the actual package file is **87.8 KiB** (hard budget 512 KiB; every adjacent
+  pair of the 24-version chain stays under ~106 KiB);
+- a receiver whose baseline has identical content but a different version
+  number (an unrelated `v1` plus the baseline as `v2`) imports the package as
+  its own `v3` and restores every file byte-identically;
+- truncated/tampered packages, a digest-bad packaged segment and missing or
+  corrupt locally reused segments all fail with the stable exit code and
+  publish nothing;
+- six independent processes importing the same package concurrently produce
+  exactly one local version (one publisher, five idempotent duplicates);
+- a `SIGKILL` mid-import followed by retry converges on exactly one complete
+  version, and re-opening only ever shows the complete version or nothing;
+- deleting the receiver baseline *and* the filler version then running
+  `collect` leaves the imported version fully restorable and range-verifiable.
+
+The whole command finishes in about 15–20 s here (suite itself ~14–16 s) and
+prints `EXCHANGE: PASS`; it also enforces the 80 s budget itself.
 
 ## CLI usage
 
@@ -66,6 +90,22 @@ node dist/src/cli.js gc --repo ./repo --version v3
 # integrity sweep and size accounting
 node dist/src/cli.js verify --repo ./repo --version v7
 node dist/src/cli.js stats --repo ./repo
+
+# --- offline exchange between two build machines (files only) -----------
+# sender: export an incremental package between two committed versions
+node dist/src/cli.js export-pack --repo ./sender-repo \
+  --from v1 --to v2 --out ./delta-v1-v2.snpkg
+
+# inspect a package without opening a repository
+node dist/src/cli.js pack-info --package ./delta-v1-v2.snpkg
+
+# receiver: seed a local baseline with byte-identical content (its version
+# number may differ), then import; the target is published as a new local vN
+node dist/src/cli.js save --repo ./receiver-repo --source ./baseline-out
+node dist/src/cli.js import-pack --repo ./receiver-repo \
+  --package ./delta-v1-v2.snpkg
+# optional pin: --baseline v2 (otherwise the matching local version is found
+# automatically by content fingerprint)
 ```
 
 Every command prints one JSON object on stdout. Exit codes are stable:
@@ -129,6 +169,76 @@ OS processes and checks:
    previously committed version restorable and makes no partial version
    visible; a collect killed mid-sweep likewise leaves all committed
    versions restorable.
+
+## Offline incremental exchange
+
+Two offline build machines exchange snapshots through one file per hand-off;
+there is no server and no network code.
+
+### Export (sender)
+
+`export-pack --from <base> --to <target> --out <pkg>` verifies both versions'
+tables and segments it ships, then writes a single container:
+
+```
+SNAPDLT1 | u32 header length | JSON header | entry blocks | sha256 trailer
+```
+
+The header lists every entry with its size and SHA-256 and carries the sender
+version names plus content fingerprints and raw-table digests of both
+endpoints. Entries are: the base manifest, the target manifest, the complete
+target segment table, and one `segments/<id>.seg` block per segment the target
+references but the base does not (the CDC delta — five chunks / ~42 KiB for the
+fixture's first adjacent pair). The trailer covers every preceding byte, and
+the package id is the SHA-256 of the whole file.
+
+### Import (receiver)
+
+`import-pack --package <pkg>` (optionally `--baseline <v>`) is a transaction
+under the same `writer` lock as save/gc:
+
+1. **Verify the package in isolation** — magic/trailer, every entry digest,
+   both manifest checksums, every target table group digest and span sum, and
+   every embedded segment's BLAKE2 id and length.
+2. **Find the local baseline by content**, not by number: a committed version
+   whose path/size/chunk-group fingerprint equals the package base (the
+   receiver's baseline can be `v2` while the sender's is `v1`), additionally
+   checked by comparing the raw base-table SHA-256.
+3. **Verify the whole target closure before publishing** — every one of the
+   target's segments is either a verified package object or an existing local
+   object whose digest and length are re-checked. A missing or corrupt byte
+   anywhere aborts with `CORRUPT`/`PATH_CORRUPT`/`NOT_FOUND` and no commit
+   marker is created; existing versions and objects are never overwritten.
+4. **Publish with the standard crash protocol** — stage segments in
+   `tmp/<token>/`, fsync and hard-link into immutable `data/`, rename the table
+   and a re-encoded manifest (local version id, same checksummed body plus an
+   `origin` record carrying the package id), then create
+   `state/committed/<v>/` as the single commit point and write
+   `state/imports/<packageId>.json`.
+
+### Exactly one version under concurrency and crashes
+
+Every import serialises on the writer lock and allocates its local version id
+only after validation. Before allocating it looks up the package id in
+`state/imports/` and scans committed manifests for the matching `origin` tag,
+so:
+
+- six (or twelve) independent processes importing the same package produce one
+  publisher and the rest `alreadyImported` duplicates pointing at the same
+  version;
+- a `SIGKILL` before the marker leaves no visible version; a kill after the
+  marker leaves a complete one (all data was durable first); a kill between
+  marker and registry is still deduped by the origin scan on retry;
+- retries after either outcome converge on a single local version; a crash can
+  leave a version-id gap, never a duplicate or a half version.
+
+### Baseline deletion and GC
+
+The imported version's table is complete, so its marker makes every segment of
+the target closure reachable to `collect` — including the chunks shared with
+the baseline. Deleting the receiver baseline (and any filler versions) and
+collecting therefore cannot reclaim data the import needs: the imported
+version restores byte-for-byte and its range reads verify exactly as before.
 
 ## How it works
 
@@ -205,11 +315,13 @@ additional payload is a little over 1 MiB, and per-version metadata (manifest
 src/chunker.ts      content-defined chunking, span/group digests, table rows
 src/repository.ts   layout, manifest format, segment I/O, version allocation
 src/save.ts         commit protocol (staging, publication, commit marker)
+src/exchange.ts     delta package codec, export-pack and idempotent import-pack
 src/restore.ts      whole-version / single-file restore, verified range reads
 src/gc.ts           delete and mark-and-sweep collection
 src/fsutil.ts       durable atomic writes, locking, stale-lock recovery
 src/account.ts      repository-payload read accounting for the suite
 src/cli.ts          command-line interface and exit codes
-test/acceptance.ts  the self-contained acceptance suite
+test/acceptance.ts  the self-contained acceptance suite (npm run accept)
+test/exchange.ts    offline exchange acceptance (npm run exchange)
 test/fixture.ts     deterministic incompressible fixture generator
 ```

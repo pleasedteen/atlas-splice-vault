@@ -13,13 +13,9 @@ import { Repository } from './repository';
 import { restoreVersion, restoreFile, readRange, verifyVersion } from './restore';
 import { saveSnapshot } from './save';
 import { deleteVersion, collectGarbage } from './gc';
+import { inspectPackage } from './exchange';
 import { RepoError, isRepoError, EXIT_CODES } from './errors';
 import { flushAccounting } from './account';
-
-interface CommandResult {
-  ok: boolean;
-  [k: string]: unknown;
-}
 
 function usage(): never {
   throw new RepoError('USAGE', USAGE_TEXT);
@@ -45,10 +41,24 @@ Commands:
   gc     --repo <dir>                        alias for delete+collect (needs --version)
   stats  --repo <dir>                        persisted byte accounting
 
+  # Offline exchange between two build machines (file-only, no network):
+  export-pack --repo <sender> --from <base-v> --to <target-v> --out <pkg>
+                                             write a delta package for two
+                                             adjacent (or any two) versions
+  import-pack --repo <receiver> --package <pkg> [--baseline <v>]
+                                             match a content-identical local
+                                             baseline, verify the whole target
+                                             closure and publish one local
+                                             version (idempotent per package)
+  pack-info   --package <pkg>                print a package summary (no repo)
+
 Options:
   --json        machine-readable JSON (default)
   --raw         for read: write the bytes themselves to --out/stdout
   --overwrite   for restore: allow a non-empty target directory
+  --from/--to   export endpoints (aliases: --base/--from-version,
+                --target/--to-version)
+  --package     package path for import-pack/pack-info (alias: --pack/--file)
 `;
 
 function parseArgs(argv: string[]): { cmd: string; opts: Record<string, string | boolean> } {
@@ -84,6 +94,23 @@ function need(opts: Record<string, string | boolean>, key: string): string {
   return v;
 }
 
+/** Read the first present string-valued option among aliases. */
+function needAny(opts: Record<string, string | boolean>, keys: string[]): string {
+  for (const key of keys) {
+    const v = opts[key];
+    if (typeof v === 'string' && v.length > 0) return v;
+  }
+  throw new RepoError('USAGE', `missing required option (one of --${keys.join(' / --')})`);
+}
+
+function optionalAny(opts: Record<string, string | boolean>, keys: string[]): string | undefined {
+  for (const key of keys) {
+    const v = opts[key];
+    if (typeof v === 'string' && v.length > 0) return v;
+  }
+  return undefined;
+}
+
 function openRepo(opts: Record<string, string | boolean>): Repository {
   return Repository.open(need(opts, 'repo'));
 }
@@ -98,7 +125,7 @@ function joinForTarget(targetDir: string, rel: string): string {
   return abs;
 }
 
-function print(obj: CommandResult): void {
+function print(obj: object): void {
   process.stdout.write(JSON.stringify(obj) + '\n');
 }
 
@@ -134,7 +161,7 @@ function main(argv: string[]): number {
         size: f.size,
         segments: f.count,
       }));
-      print({ ok: true, version: m.version, createdAt: m.createdAt, files });
+      print({ ok: true, version: m.version, createdAt: m.createdAt, files, origin: m.origin ?? null });
       return 0;
     }
     case 'restore': {
@@ -232,6 +259,34 @@ function main(argv: string[]): number {
         versions: repo.listVersions(),
         segments: repo.listAllSegments().length,
       });
+      return 0;
+    }
+    case 'pack-info':
+    case 'packinfo':
+    case 'inspect-pack': {
+      const pkgPath = needAny(opts, ['package', 'pack', 'file']);
+      print(inspectPackage(pkgPath));
+      return 0;
+    }
+    case 'export-pack':
+    case 'export-delta':
+    case 'export': {
+      const repo = openRepo(opts);
+      const from = needAny(opts, ['from', 'base', 'from-version', 'base-version']);
+      const to = needAny(opts, ['to', 'target', 'to-version', 'target-version']);
+      const out = needAny(opts, ['out', 'package', 'pack', 'file']);
+      const r = repo.exportDelta({ from, to, out: resolve(out) });
+      print(r);
+      return 0;
+    }
+    case 'import-pack':
+    case 'import-delta':
+    case 'import': {
+      const repo = openRepo(opts);
+      const packagePath = needAny(opts, ['package', 'pack', 'file']);
+      const baseline = optionalAny(opts, ['baseline', 'base-version', 'base']);
+      const r = repo.importDelta({ packagePath: resolve(packagePath), baseline });
+      print(r);
       return 0;
     }
     default:

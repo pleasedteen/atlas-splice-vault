@@ -90,6 +90,24 @@ export interface FileRecord {
   groupHashes: string[];
 }
 
+export interface ManifestOrigin {
+  /** Provenance tag for versions produced by importing an exchange package. */
+  kind: 'delta-package';
+  /** SHA-256 of the complete package file bytes (the idempotency key). */
+  packageId: string;
+  packageSha256: string;
+  /** Sender version names the package was exported between. */
+  sourceBaseVersion: string;
+  sourceTargetVersion: string;
+  /** Content fingerprints of the sender base/target manifest bodies. */
+  baseFingerprint: string;
+  targetFingerprint: string;
+  /** Local committed version whose content matched the package base. */
+  baselineVersion: string;
+  exportedAt?: string;
+  importedAt: string;
+}
+
 export interface Manifest {
   format: typeof FORMAT_VERSION;
   version: string;
@@ -97,6 +115,8 @@ export interface Manifest {
   files: FileRecord[];
   /** Size in bytes of manifests/<version>.tab. */
   tableBytes: number;
+  /** Present only for versions published by `import-pack`. */
+  origin?: ManifestOrigin;
 }
 
 export interface ChunkRef {
@@ -180,9 +200,11 @@ interface ManifestDisk {
   createdAt: string;
   bodyHash: string;
   body: ManifestBody;
+  origin?: ManifestOrigin;
 }
 
-export function encodeManifest(m: Manifest): Buffer {
+/** Canonical hash of the checksummed manifest body (also the on-disk bodyHash). */
+export function manifestBodyHash(m: Manifest): string {
   const files = m.files.map((f) => ({
     p: f.path,
     s: f.size,
@@ -193,7 +215,21 @@ export function encodeManifest(m: Manifest): Buffer {
     gh: f.groupHashes,
   }));
   const body: ManifestBody = { tableBytes: m.tableBytes, files };
-  const bodyHash = sha256Hex(JSON.stringify(body));
+  return sha256Hex(JSON.stringify(body));
+}
+
+export function encodeManifest(m: Manifest): Buffer {
+  const bodyHash = manifestBodyHash(m);
+  const files = m.files.map((f) => ({
+    p: f.path,
+    s: f.size,
+    m: f.mode,
+    b: f.base,
+    c: f.count,
+    sp: f.spans,
+    gh: f.groupHashes,
+  }));
+  const body: ManifestBody = { tableBytes: m.tableBytes, files };
   const disk: ManifestDisk = {
     format: FORMAT_VERSION,
     kind: 'manifest',
@@ -202,6 +238,7 @@ export function encodeManifest(m: Manifest): Buffer {
     bodyHash,
     body,
   };
+  if (m.origin) disk.origin = m.origin;
   return Buffer.from(JSON.stringify(disk) + '\n', 'utf8');
 }
 
@@ -299,12 +336,35 @@ export function parseManifest(buf: Buffer, version: string, path: string): Manif
       { version, path },
     );
   }
+  let origin: ManifestOrigin | undefined;
+  if (disk.origin !== undefined) {
+    const o = disk.origin as Partial<ManifestOrigin>;
+    if (
+      o.kind !== 'delta-package' ||
+      typeof o.packageId !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(o.packageId) ||
+      typeof o.packageSha256 !== 'string' ||
+      typeof o.sourceBaseVersion !== 'string' ||
+      typeof o.sourceTargetVersion !== 'string' ||
+      typeof o.baseFingerprint !== 'string' ||
+      typeof o.targetFingerprint !== 'string' ||
+      typeof o.baselineVersion !== 'string' ||
+      typeof o.importedAt !== 'string'
+    ) {
+      throw new CorruptMetadataError(
+        `manifest for version ${version} has an invalid exchange origin record`,
+        { version, path },
+      );
+    }
+    origin = disk.origin;
+  }
   return {
     format: FORMAT_VERSION,
     version,
     createdAt: disk.createdAt,
     files,
     tableBytes: body.tableBytes,
+    origin,
   };
 }
 
@@ -351,6 +411,101 @@ function decodeRecords(buf: Buffer): ChunkRef[] {
     });
   }
   return out;
+}
+
+/**
+ * Verify one 64-record table group held in memory: its digest must match the
+ * manifest and its record lengths must bridge the neighbouring span offsets.
+ * Shared by on-disk range reads and by exchange-package table verification.
+ */
+function verifyGroupBuffer(
+  manifestVersion: string,
+  file: FileRecord,
+  group: number,
+  buf: Buffer,
+  requestedPath: string,
+  source: string,
+): ChunkRef[] {
+  const actual = sha256HexBuf(buf);
+  if (actual !== file.groupHashes[group]) {
+    throw new RepoError(
+      'CORRUPT',
+      `segment table group ${group} of version ${manifestVersion} failed its digest check`,
+      {
+        version: manifestVersion,
+        path: requestedPath,
+        table: source,
+        group,
+        expected: file.groupHashes[group],
+        actual,
+      },
+    );
+  }
+  const refs = decodeRecords(buf);
+  let sum = 0;
+  for (const r of refs) sum += r.length;
+  if (file.spans[group + 1]! - file.spans[group]! !== sum) {
+    throw new RepoError(
+      'CORRUPT',
+      `segment table group ${group} of version ${manifestVersion} is inconsistent with the manifest`,
+      { version: manifestVersion, path: requestedPath, table: source, group },
+    );
+  }
+  return refs;
+}
+
+/**
+ * Verify a complete table held in memory (e.g. a table embedded in an exchange
+ * package): every group digest and span sum is checked, record counts and the
+ * total length must agree with the manifest. Returns the chunk refs per file.
+ */
+export function verifyTableBuffer(manifest: Manifest, table: Buffer, source = '<memory>'): ChunkRef[][] {
+  if (table.length !== manifest.tableBytes) {
+    throw new CorruptMetadataError(
+      `version ${manifest.version} table is ${table.length} bytes, manifest says ${manifest.tableBytes}`,
+      { version: manifest.version, table: source, expected: manifest.tableBytes, actual: table.length },
+    );
+  }
+  if (table.length % RECORD_SIZE !== 0) {
+    throw new CorruptMetadataError(`version ${manifest.version} table has a bad record size`, {
+      version: manifest.version,
+      table: source,
+    });
+  }
+  const perFile: ChunkRef[][] = [];
+  for (const f of manifest.files) {
+    const refs: ChunkRef[] = [];
+    for (let g = 0; g < f.groupHashes.length; g++) {
+      const firstChunk = g * GROUP_STRIDE;
+      const count = Math.min(GROUP_STRIDE, f.count - firstChunk);
+      const offset = (f.base + firstChunk) * RECORD_SIZE;
+      const length = count * RECORD_SIZE;
+      const groupBuf = table.subarray(offset, offset + length);
+      if (groupBuf.length !== length) {
+        throw new CorruptMetadataError(
+          `version ${manifest.version} table group ${g} is truncated`,
+          { version: manifest.version, path: f.path, group: g, table: source },
+        );
+      }
+      refs.push(...verifyGroupBuffer(manifest.version, f, g, groupBuf, f.path, source));
+    }
+    if (refs.length !== f.count) {
+      throw new CorruptMetadataError(
+        `version ${manifest.version} table has ${refs.length} chunks for ${f.path}, expected ${f.count}`,
+        { version: manifest.version, path: f.path, table: source },
+      );
+    }
+    let total = 0;
+    for (const r of refs) total += r.length;
+    if (total !== f.size) {
+      throw new CorruptMetadataError(
+        `version ${manifest.version} chunk lengths for ${f.path} sum to ${total}, file size is ${f.size}`,
+        { version: manifest.version, path: f.path, expected: f.size, actual: total, table: source },
+      );
+    }
+    perFile.push(refs);
+  }
+  return perFile;
 }
 
 // ---------------------------------------------------------------------------
@@ -400,6 +555,7 @@ export class Repository {
       'state/committed',
       'state/leases',
       'state/locks',
+      'state/imports',
       'tmp',
     ]) {
       ensureDir(join(root, p));
@@ -603,33 +759,7 @@ export class Repository {
       );
     }
     accountPayloadRead(buf.length);
-    const actual = sha256HexBuf(buf);
-    if (actual !== file.groupHashes[group]) {
-      throw new RepoError(
-        'CORRUPT',
-        `segment table group ${group} of version ${manifest.version} failed its digest check`,
-        {
-          version: manifest.version,
-          path: requestedPath,
-          table: path,
-          group,
-          expected: file.groupHashes[group],
-          actual,
-        },
-      );
-    }
-    const refs = decodeRecords(buf);
-    // The group's segment lengths must agree with the sparse offset map.
-    let sum = 0;
-    for (const r of refs) sum += r.length;
-    if (file.spans[group + 1]! - file.spans[group]! !== sum) {
-      throw new RepoError(
-        'CORRUPT',
-        `segment table group ${group} of version ${manifest.version} is inconsistent with the manifest`,
-        { version: manifest.version, path: requestedPath },
-      );
-    }
-    return refs;
+    return verifyGroupBuffer(manifest.version, file, group, buf, requestedPath, path);
   }
 
   /**
@@ -732,6 +862,16 @@ export class Repository {
   deleteVersion(version: string): boolean {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     return (require('./gc') as typeof import('./gc')).deleteVersion(this, version);
+  }
+
+  exportDelta(opts: { from: string; to: string; out: string }) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    return (require('./exchange') as typeof import('./exchange')).exportDelta(this, opts);
+  }
+
+  importDelta(opts: { packagePath: string; baseline?: string }) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    return (require('./exchange') as typeof import('./exchange')).importDelta(this, opts);
   }
 
   collect(): { removedSegments: number; removedBytes: number; removedManifests: number } {
