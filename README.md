@@ -24,11 +24,29 @@ database. Node.js ≥ 20 and TypeScript are the only requirements.
 
 ```sh
 npm install
-npm run accept        # builds, then runs the full fixture suite (one command)
+npm run accept        # builds, then runs both fixture suites (one command)
 ```
 
-`npm run accept` finishes in well under 80 seconds on an ordinary machine
-(about 25–30 s here) and prints a numbered PASS/FAIL list plus a summary.
+`npm run accept` runs the main 27-check suite (`test/acceptance.ts`, about
+28–35 s here) followed by the 40-check reader-pin suite
+(`test/acceptance-pins.ts`, about 2 s). The whole command finishes in well
+under 80 seconds on an ordinary machine (about 35 s here) and prints numbered
+PASS/FAIL lists plus summaries.
+
+For a strictly offline run that uses only the local TypeScript toolchain and
+local fixtures (no network at all; `node_modules` must already be installed),
+the single command is:
+
+```sh
+npm run accept:offline   # = bash scripts/accept-offline.sh
+```
+
+It builds with `node_modules/.bin/tsc`, runs both suites and enforces the
+80 s wall-clock limit itself. You can also run just the concurrency regression:
+
+```sh
+npm run accept:pins
+```
 
 ## CLI usage
 
@@ -129,6 +147,27 @@ OS processes and checks:
    previously committed version restorable and makes no partial version
    visible; a collect killed mid-sweep likewise leaves all committed
    versions restorable.
+9. **Delete versus a half-finished reader** (`test/acceptance-pins.ts`,
+   40 checks on small local fixtures): a real `read`/`restore` process parks
+   immediately after reading and verifying its first segment (driven by the
+   `SNAPREPO_PAUSE_DIR` coordination hook). While it is parked:
+   - `delete` of the parked version still completes, and `list`/`read`/
+     `restore` from fresh processes immediately fail with exit code 3
+     (`NOT_FOUND`);
+   - `collect` releases the exclusive segments of *other* deleted versions
+     and its `removedBytes`/`removedSegments` exactly equal the files the
+     filesystem actually lost (the suite snapshots `data/` before and after);
+   - the parked version's segments and `.mft`/`.tab` are retained by a live
+     reader pin, so releasing the parked request lets it read every byte,
+     pass every digest check and restore byte-identically;
+   - a parked reader killed with `SIGKILL` leaves its pin behind; the next
+     `collect` reaps the dead pin, frees the segments that lost their last
+     reference and keeps every segment still referenced by a retained
+     version (which restores byte-identically);
+   - the parked 32 KiB read and a separate cold 32 KiB read both stay under
+     512 KiB of accounted payload with pin coordination enabled
+     (measured ≈ 44–53 KiB), and a damaged segment still fails with the
+     requested version and path.
 
 ## How it works
 
@@ -191,6 +230,41 @@ all remaining committed versions and unlinks everything else. Save and collect
 take the same `writer` lock for their critical sections, so an interleaved
 cleanup can never sweep an object a live or newly committed version needs.
 
+### Reader pins: deleting a version while a read is half-done
+
+A range read or restore can take appreciable time (many segments, each
+digest-verified). The older model had a gap: the operation opened and read
+segments one at a time with short-lived `readFileSync` calls and held no
+reservation, so if the version's marker was removed and a `collect` ran while
+the reader was between segments, the version's now-unreachable segments (and
+its `.mft`/`.tab`) could be unlinked and the resumed request failed with
+`CORRUPT`.
+
+Every read/restore/verify therefore registers a **reader pin**
+(`state/pins/<token>.json`, containing pid, version and timestamp) for the
+duration of the operation and removes it in a `finally`. Collect, while
+holding its locks:
+
+1. scans `state/pins/`; a pin whose owner pid is alive (`kill(pid, 0)`, with
+   a generous age fallback) makes that version's full segment set part of the
+   protected reachable set **and** keeps its manifest/table during the
+   metadata purge;
+2. reaps pins whose owner is dead (a `SIGKILL`ed reader cannot run its
+   `finally`), after which the next sweep releases exactly the segments that
+   lost their last reference — segments still reachable from committed
+   versions are untouched;
+3. counts `removedBytes` from `stat` of each entry it actually unlinks and
+   adds to the counter only after a successful unlink, so the report is the
+   real released payload.
+
+Deletion itself never waits on a reader: reads do not hold the `writer`
+lock and pin files are published atomically, so `delete` and new requests
+proceed immediately while a parked reader keeps its objects. The fixture
+suite exercises the park point through an opt-in hook
+(`SNAPREPO_PAUSE_DIR=<dir>`: the CLI writes `<dir>/ready` after the first
+verified segment and polls for `<dir>/release`; `SNAPREPO_PAUSE_TIMEOUT_MS`
+bounds the wait). The hook is inert in normal use.
+
 ### Why the 80 MiB budget is met
 
 Only the first version stores 16 MiB. Each edit invalidates the chunks it
@@ -203,13 +277,17 @@ additional payload is a little over 1 MiB, and per-version metadata (manifest
 
 ```
 src/chunker.ts      content-defined chunking, span/group digests, table rows
-src/repository.ts   layout, manifest format, segment I/O, version allocation
+src/repository.ts   layout, manifest format, segment I/O, version allocation, reader pins
 src/save.ts         commit protocol (staging, publication, commit marker)
 src/restore.ts      whole-version / single-file restore, verified range reads
-src/gc.ts           delete and mark-and-sweep collection
+src/gc.ts           delete and mark-and-sweep collection (pin-aware)
+src/pause.ts        opt-in first-segment pause hook for the concurrency fixtures
 src/fsutil.ts       durable atomic writes, locking, stale-lock recovery
 src/account.ts      repository-payload read accounting for the suite
 src/cli.ts          command-line interface and exit codes
-test/acceptance.ts  the self-contained acceptance suite
+test/acceptance.ts      the main self-contained acceptance suite (A–E)
+test/acceptance-pins.ts  reader-pin / delete-vs-read / kill-reap suite (P–R)
 test/fixture.ts     deterministic incompressible fixture generator
+test/harness.ts     fresh-process CLI runner and mutation/assertion helpers
+scripts/accept-offline.sh  one offline command: build + both suites, 80 s gate
 ```

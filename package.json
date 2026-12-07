@@ -10,7 +10,10 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "accept": "npm run build && node dist/test/acceptance.js",
+    "accept": "npm run build && node dist/test/acceptance.js && node dist/test/acceptance-pins.js",
+    "accept:main": "npm run build && node dist/test/acceptance.js",
+    "accept:pins": "npm run build && node dist/test/acceptance-pins.js",
+    "accept:offline": "bash scripts/accept-offline.sh",
     "test": "npm run accept"
   },
   "engines": {

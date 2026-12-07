@@ -33,6 +33,7 @@ import { dirname, resolve, sep } from 'node:path';
 import { Repository } from './repository';
 import type { FileRecord, Manifest } from './repository';
 import { RepoError } from './errors';
+import { pauseAfterFirstSegment } from './pause';
 
 export interface RestoreResult {
   version: string;
@@ -94,24 +95,31 @@ export function restoreFile(
 ): { version: string; path: string; bytes: number; verifiedSegments: number } {
   const manifest = requireCommitted(repo, version);
   const entry = findFile(manifest, filePath);
-  let verifiedSegments = 0;
-  const data = assembleFile(repo, manifest, entry, () => verifiedSegments++);
-  const dest = resolve(targetFile);
-  mkdirSync(dirname(dest), { recursive: true });
-  const tmp = `${dest}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
-  writeFileSync(tmp, data);
+  // Hold a reader pin for the whole assembly + publication so a concurrent
+  // delete/collect cannot sweep this version's segments or table mid-restore.
+  const pin = repo.acquireReadPin(version);
   try {
-    renameSync(tmp, dest);
-  } catch (e) {
-    rmSync(tmp, { force: true });
-    throw e;
+    let verifiedSegments = 0;
+    const data = assembleFile(repo, manifest, entry, () => verifiedSegments++);
+    const dest = resolve(targetFile);
+    mkdirSync(dirname(dest), { recursive: true });
+    const tmp = `${dest}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+    writeFileSync(tmp, data);
+    try {
+      renameSync(tmp, dest);
+    } catch (e) {
+      rmSync(tmp, { force: true });
+      throw e;
+    }
+    try {
+      chmodSync(dest, entry.mode);
+    } catch {
+      /* permissions are advisory */
+    }
+    return { version, path: entry.path, bytes: data.length, verifiedSegments };
+  } finally {
+    pin.release();
   }
-  try {
-    chmodSync(dest, entry.mode);
-  } catch {
-    /* permissions are advisory */
-  }
-  return { version, path: entry.path, bytes: data.length, verifiedSegments };
 }
 
 /** Reverse-check that a committed version exists before reading its files. */
@@ -145,35 +153,43 @@ export function restoreVersion(
     mkdirSync(root, { recursive: true });
   }
 
-  // Assemble and verify every file before writing anything, so a damaged
-  // version never leaves a partial tree behind on a fresh target.
-  let verifiedSegments = 0;
-  const assembled: Array<{ entry: FileRecord; data: Buffer }> = [];
-  for (const entry of manifest.files) {
-    const data = assembleFile(repo, manifest, entry, () => verifiedSegments++);
-    assembled.push({ entry, data });
-  }
-
-  let totalBytes = 0;
-  for (const { entry, data } of assembled) {
-    const dest = safeJoin(root, entry.path);
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, data);
-    try {
-      chmodSync(dest, entry.mode);
-    } catch {
-      /* permissions are advisory */
+  // Pin the version for the entire restore: the fixture concurrency scenario
+  // parks this process after the first segment; delete + collect must still be
+  // able to run and must not remove the segments/table the rest needs.
+  const pin = repo.acquireReadPin(version);
+  try {
+    // Assemble and verify every file before writing anything, so a damaged
+    // version never leaves a partial tree behind on a fresh target.
+    let verifiedSegments = 0;
+    const assembled: Array<{ entry: FileRecord; data: Buffer }> = [];
+    for (const entry of manifest.files) {
+      const data = assembleFile(repo, manifest, entry, () => verifiedSegments++);
+      assembled.push({ entry, data });
     }
-    totalBytes += data.length;
-  }
 
-  return {
-    version,
-    targetDir: root,
-    fileCount: manifest.files.length,
-    totalBytes,
-    verifiedSegments,
-  };
+    let totalBytes = 0;
+    for (const { entry, data } of assembled) {
+      const dest = safeJoin(root, entry.path);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, data);
+      try {
+        chmodSync(dest, entry.mode);
+      } catch {
+        /* permissions are advisory */
+      }
+      totalBytes += data.length;
+    }
+
+    return {
+      version,
+      targetDir: root,
+      fileCount: manifest.files.length,
+      totalBytes,
+      verifiedSegments,
+    };
+  } finally {
+    pin.release();
+  }
 }
 
 /** Assemble one file's bytes, verifying each chunk before delivering it. */
@@ -193,6 +209,9 @@ export function assembleFile(
     } catch (e) {
       throw annotateSegmentError(e, manifest.version, entry.path, ref.id);
     }
+    // Fixture hook: park exactly after the first segment has been read and
+    // digest-verified. Inert unless SNAPREPO_PAUSE_DIR is set.
+    pauseAfterFirstSegment({ scope: 'restore', version: manifest.version, path: entry.path, segment: ref.id });
     if (onVerified) onVerified(ref.id);
     parts.push(data);
     assembled += data.length;
@@ -274,42 +293,59 @@ export function readRange(
     return { version, path: entry.path, offset, length, data: Buffer.alloc(0), verifiedSegments: 0 };
   }
 
-  const { start, end } = chunkWindow(entry, offset, length);
-  const refs = repo.readTableSlice(manifest, entry, start, end, entry.path);
+  // Pin the version before touching its table/segments: a concurrent delete
+  // removes only the marker; a concurrent collect must honour this pin and
+  // keep the version's objects until the range has been delivered.
+  const pin = repo.acquireReadPin(version);
+  try {
+    const { start, end } = chunkWindow(entry, offset, length);
+    const refs = repo.readTableSlice(manifest, entry, start, end, entry.path);
 
-  const chunks: Buffer[] = [];
-  let verifiedSegments = 0;
-  let pos = entry.spans[Math.floor(start / 64)]!;
-  const skip = start % 64;
-  for (let i = 0; i < skip; i++) pos += refs[i]!.length;
-  for (let i = skip; i < refs.length; i++) {
-    const ref = refs[i]!;
-    const cStart = pos;
-    const cEnd = pos + ref.length;
-    pos = cEnd;
-    if (cEnd <= offset || cStart >= offset + length) continue;
-    const data = readSegmentAt(repo, manifest.version, entry.path, ref);
-    verifiedSegments++;
-    const from = Math.max(0, offset - cStart);
-    const to = Math.min(data.length, offset + length - cStart);
-    chunks.push(data.subarray(from, to));
+    const chunks: Buffer[] = [];
+    let verifiedSegments = 0;
+    let pos = entry.spans[Math.floor(start / 64)]!;
+    const skip = start % 64;
+    for (let i = 0; i < skip; i++) pos += refs[i]!.length;
+    for (let i = skip; i < refs.length; i++) {
+      const ref = refs[i]!;
+      const cStart = pos;
+      const cEnd = pos + ref.length;
+      pos = cEnd;
+      if (cEnd <= offset || cStart >= offset + length) continue;
+      const data = readSegmentAt(repo, manifest.version, entry.path, ref);
+      verifiedSegments++;
+      // Fixture hook: park after the first segment covering the range has
+      // been read and verified. Later segments are fetched after release;
+      // the pin guarantees their files are still present.
+      pauseAfterFirstSegment({
+        scope: 'read',
+        version: manifest.version,
+        path: entry.path,
+        segment: ref.id,
+      });
+      const from = Math.max(0, offset - cStart);
+      const to = Math.min(data.length, offset + length - cStart);
+      chunks.push(data.subarray(from, to));
+    }
+    const out = Buffer.concat(chunks);
+    if (out.length !== length) {
+      throw new RepoError(
+        'CORRUPT',
+        `range [${offset}, ${offset + length}) of ${entry.path} in ${version} assembled ${out.length} bytes`,
+        { version, path: entry.path, expected: length, actual: out.length },
+      );
+    }
+    return {
+      version,
+      path: entry.path,
+      offset,
+      length,
+      data: out,
+      verifiedSegments,
+    };
+  } finally {
+    pin.release();
   }
-  const out = Buffer.concat(chunks);
-  if (out.length !== length) {
-    throw new RepoError(
-      'CORRUPT',
-      `range [${offset}, ${offset + length}) of ${entry.path} in ${version} assembled ${out.length} bytes`,
-      { version, path: entry.path, expected: length, actual: out.length },
-    );
-  }
-  return {
-    version,
-    path: entry.path,
-    offset,
-    length,
-    data: out,
-    verifiedSegments,
-  };
 }
 
 /** Verify every payload byte referenced by a version without restoring it. */
@@ -318,17 +354,22 @@ export function verifyVersion(
   version: string,
 ): { ok: true; segments: number; bytes: number; files: number } {
   const manifest = requireCommitted(repo, version);
-  const seen = new Set<string>();
-  let bytes = 0;
-  for (const f of manifest.files) {
-    for (const ref of repo.readAllChunks(manifest, f)) {
-      if (seen.has(ref.id)) continue;
-      seen.add(ref.id);
-      const data = readSegmentAt(repo, version, f.path, ref);
-      bytes += data.length;
+  const pin = repo.acquireReadPin(version);
+  try {
+    const seen = new Set<string>();
+    let bytes = 0;
+    for (const f of manifest.files) {
+      for (const ref of repo.readAllChunks(manifest, f)) {
+        if (seen.has(ref.id)) continue;
+        seen.add(ref.id);
+        const data = readSegmentAt(repo, version, f.path, ref);
+        bytes += data.length;
+      }
     }
+    return { ok: true, segments: seen.size, bytes, files: manifest.files.length };
+  } finally {
+    pin.release();
   }
-  return { ok: true, segments: seen.size, bytes, files: manifest.files.length };
 }
 
 /**

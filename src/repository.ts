@@ -9,7 +9,8 @@
  *     manifests/<version>.tab      immutable, checksummed segment table
  *     state/committed/<version>/   published versions; presence == committed
  *     state/version-next           monotonic version allocator
- *     state/leases/<token>.json    committed save records (informational)
+ *     state/leases/<token>.json     committed save records (informational)
+ *     state/pins/<token>.json      live read/restore reservations (reader pins)
  *     state/locks/                 writer / collector advisory locks
  *     tmp/<token>/                 private staging, never referenced directly
  *
@@ -30,6 +31,11 @@
  * Garbage collection reads the tables of all committed, not-yet-deleted
  * versions and deletes objects outside that reachable set. It holds the same
  * `writer` lock as save, so reachability cannot change while it sweeps.
+ * In-flight reads/restores additionally write a pin under state/pins/; collect
+ * expands the reachable set (and keeps the manifest/table) for every pin whose
+ * owner pid is alive, so a version deleted while a reader is half-done is not
+ * swept. Dead pins from SIGKILLed readers are reaped and their objects swept on
+ * the next collect.
  *
  * Why a segment table instead of a fat manifest?
  * -------------------------------------------------
@@ -51,15 +57,21 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  rmSync,
   statSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { RepoError, CorruptMetadataError } from './errors';
-import { atomicWrite, atomicWriteJson, ensureDir } from './fsutil';
+import { atomicWrite, atomicWriteJson, ensureDir, processToken } from './fsutil';
 import { segmentId } from './chunker';
 import { accountPayloadRead } from './account';
 
 export const FORMAT_VERSION = 1;
+
+/** Subdirectory of `state/` holding live read/restore pins. */
+export const PINS_DIR = 'pins';
+/** Marker kind written into every pin record. */
+export const READ_PIN_KIND = 'snaprepo-read-pin';
 
 /** Chunks per table group. 64 * 20 = 1.3 KiB per fetched group. */
 export const GROUP_STRIDE = 64;
@@ -123,6 +135,30 @@ export interface ByteAccounting {
   segments: number;
   metadata: number;
   total: number;
+}
+
+/**
+ * A persistent reservation held by an in-flight read/restore process.
+ *
+ * A pin names the version the reader is decoding. Collect expands the
+ * reachable set with every segment referenced by a *live* pin's version and
+ * keeps that version's manifest/table, so deleting the commit marker while a
+ * read is parked cannot make the segments (or metadata) it still needs vanish.
+ * The record is removed when the operation finishes; SIGKILL leaves it behind
+ * and collect reaps it once its owner pid is gone.
+ */
+export interface ReadPinRecord {
+  kind: typeof READ_PIN_KIND;
+  token: string;
+  pid: number;
+  version: string;
+  createdAt: string;
+}
+
+export interface ReadPinHandle {
+  readonly token: string;
+  readonly record: ReadPinRecord;
+  release(): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -399,6 +435,7 @@ export class Repository {
       'manifests',
       'state/committed',
       'state/leases',
+      'state/pins',
       'state/locks',
       'tmp',
     ]) {
@@ -433,6 +470,86 @@ export class Repository {
   }
   versionCounterPath(): string {
     return join(this.root, 'state', 'version-next');
+  }
+  pinDir(): string {
+    return join(this.root, 'state', PINS_DIR);
+  }
+  pinPath(token: string): string {
+    return join(this.pinDir(), `${token}.json`);
+  }
+
+  // -- reader pins --------------------------------------------------------
+
+  /**
+   * Register a read pin for `version` for the current process. The pin file is
+   * published atomically (temp + rename) so a collector scanning the directory
+   * never observes a half-written record. The returned handle removes the pin
+   * on normal completion; a killed process simply leaves the record for the
+   * next collect to reap.
+   */
+  acquireReadPin(version: string): ReadPinHandle {
+    ensureDir(this.pinDir());
+    const token = processToken();
+    const record: ReadPinRecord = {
+      kind: READ_PIN_KIND,
+      token,
+      pid: process.pid,
+      version,
+      createdAt: new Date().toISOString(),
+    };
+    atomicWriteJson(this.pinPath(token), record);
+    let released = false;
+    return {
+      token,
+      record,
+      release: () => {
+        if (released) return;
+        released = true;
+        try {
+          rmSync(this.pinPath(token), { force: true });
+        } catch {
+          /* already gone; the next collect reaps the leftover */
+        }
+      },
+    };
+  }
+
+  /** Read and validate every pin record currently on disk (torn files ignored). */
+  listReadPins(): ReadPinRecord[] {
+    let names: string[];
+    try {
+      names = readdirSync(this.pinDir());
+    } catch {
+      return [];
+    }
+    const out: ReadPinRecord[] = [];
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const rec = JSON.parse(readFileSync(join(this.pinDir(), name), 'utf8')) as Partial<ReadPinRecord>;
+        if (
+          rec &&
+          rec.kind === READ_PIN_KIND &&
+          typeof rec.token === 'string' &&
+          typeof rec.pid === 'number' &&
+          Number.isInteger(rec.pid) &&
+          typeof rec.version === 'string' &&
+          isVersionName(rec.version) &&
+          typeof rec.createdAt === 'string'
+        ) {
+          out.push(rec as ReadPinRecord);
+        }
+      } catch {
+        // A torn/unknown pin file is ignored here; collect removes it during
+        // its stale-pin sweep.
+      }
+    }
+    return out;
+  }
+
+  /** Remove one pin record (used by collect when its owner is dead). */
+  removeReadPin(token: string): void {
+    rmSync(this.pinPath(token), { force: true });
   }
 
   // -- objects ------------------------------------------------------------
@@ -734,7 +851,7 @@ export class Repository {
     return (require('./gc') as typeof import('./gc')).deleteVersion(this, version);
   }
 
-  collect(): { removedSegments: number; removedBytes: number; removedManifests: number } {
+  collect(): import('./gc').CollectResult {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     return (require('./gc') as typeof import('./gc')).collectGarbage(this);
   }
