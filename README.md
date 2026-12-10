@@ -18,17 +18,26 @@ database. Node.js ≥ 20 and TypeScript are the only requirements.
 - **read** — read a verified byte range of one file of one version.
 - **delete / collect** — remove old versions and reclaim data that the
   retained versions no longer reference.
+- **compact (在线合卷)** — online, batched, pausable packing of the many
+  small segment files into a handful of ~1 MiB volumes, so a disk that
+  limits the number of files can keep taking versions. It can be paused
+  between batches (other processes may save/delete meanwhile), stopped,
+  resumed after a SIGKILL, and never endangers a committed version.
 - **verify / stats / show** — integrity sweep, byte accounting, manifest view.
 
-## Install and run the acceptance suite
+## Install and run the acceptance suites
 
 ```sh
 npm install
 npm run accept        # builds, then runs the full fixture suite (one command)
+npm run online        # builds, then runs the online-compaction suite
+npm run test:all      # builds and runs both suites (about 25 s here)
 ```
 
 `npm run accept` finishes in well under 80 seconds on an ordinary machine
-(about 25–30 s here) and prints a numbered PASS/FAIL list plus a summary.
+(about 15 s here) and prints a numbered PASS/FAIL list plus a summary.
+`npm run online` covers both the normal and the SIGKILL (abort) cases in
+about 8 s and likewise exits non-zero on any failure.
 
 ## CLI usage
 
@@ -62,6 +71,17 @@ node dist/src/cli.js delete --repo ./repo --version v3
 node dist/src/cli.js collect --repo ./repo
 # or both at once
 node dist/src/cli.js gc --repo ./repo --version v3
+
+# online compaction: pack thousands of segment files into ~1 MiB volumes.
+# Runs in bounded batches; each batch re-checks a control file, so it pauses
+# at a batch boundary without holding any lock while parked.
+node dist/src/cli.js compact --repo ./repo                 # run/resume to completion
+node dist/src/cli.js compact --repo ./repo --pause         # park at the next batch
+node dist/src/cli.js compact --repo ./repo --resume        # continue a parked run
+node dist/src/cli.js compact --repo ./repo --stop          # finish the current batch, then stop
+node dist/src/cli.js compact --repo ./repo --status        # inspect journal + control state
+# --pause may be issued before any compaction exists; an arm-pause sentinel
+# guarantees the next run parks after its first batch.
 
 # integrity sweep and size accounting
 node dist/src/cli.js verify --repo ./repo --version v7
@@ -191,6 +211,56 @@ all remaining committed versions and unlinks everything else. Save and collect
 take the same `writer` lock for their critical sections, so an interleaved
 cleanup can never sweep an object a live or newly committed version needs.
 
+### Online compaction (在线合卷)
+
+A build machine whose archive disk caps the number of files cannot keep
+growing one `.seg` per chunk. Compaction repacks the reachable segment
+objects into a small number of ~1 MiB **volumes** under `packs/`:
+
+```
+packs/pack-<generation>-<seq>.pak   concatenated segment payloads
+packs/pack-<generation>-<seq>.idx   JSON header + fixed-width 24-byte records
+                                    (16-byte id, uint32 offset, uint32 length)
+```
+
+Reads stay content-addressed and verified: the index maps a segment id to
+its volume/offset/length, the bytes are read with a positioned read, and the
+BLAKE2 digest is checked exactly as for a loose segment. A range read still
+touches only the manifest, one or two table groups and the few segments
+covering the range — now fetched from inside volumes.
+
+The work is driven by `state/compact/journal.json`, rewritten atomically
+after every durable batch, and a `control.json` plus an `arm-pause`
+sentinel. Properties:
+
+- **Batched and pausable.** Each batch packs a bounded payload budget
+  (default 4 MiB) and publishes the resulting volumes, then releases the
+  writer lock. Between batches the packer polls the control file without
+  holding a lock, so another process can save or delete while it is parked.
+- **Online and serialised.** Batches take the same `writer` lock as save and
+  delete (plus the `collector` lock), so reachability is fixed for the
+  duration of a batch and a `collect` can never sweep data being packed.
+- **No data loss at the switch-over.** The drain never deletes reachable
+  loose objects. Finalize runs entirely under the writer lock, converges
+  until no reachable loose segment remains outside a volume, and only then
+  removes loose copies. A safety gate refuses to unlink any reachable
+  segment that has no packed copy, so a bookkeeping error fails loudly
+  rather than corrupting a version.
+- **Dead bytes are rewritten out.** If a delete during the run leaves
+  unreachable segments inside an already-published volume, finalize builds
+  one clean generation containing exactly the still-reachable segments and
+  drops the old generation, so the size budget is actually reclaimed.
+- **Crash-safe and resumable.** Volumes are renamed into `packs/` and
+  fsynced before the journal names them; the journal is durable before any
+  loose object is removed. A SIGKILL loses at most the in-flight batch. A new
+  process adopts every complete volume on disk, sweeps unpaired debris, and
+  resumes from the journal. A deleted version's committed marker is already
+  gone, so it can never reappear regardless of leftover bytes.
+
+`stats` reports both `looseSegments` and `packVolumes`; after a completed
+compaction the loose count is zero and the repository is dominated by a
+handful of volume files plus per-version manifests.
+
 ### Why the 80 MiB budget is met
 
 Only the first version stores 16 MiB. Each edit invalidates the chunks it
@@ -203,13 +273,37 @@ additional payload is a little over 1 MiB, and per-version metadata (manifest
 
 ```
 src/chunker.ts      content-defined chunking, span/group digests, table rows
-src/repository.ts   layout, manifest format, segment I/O, version allocation
+src/repository.ts   layout, manifest format, segment I/O (loose + packed), version allocation
+src/pack.ts         packed volumes: writers, index format, positioned reads, debris sweep
+src/compact.ts      online compaction: batching, journal, pause/resume/stop, finalize
 src/save.ts         commit protocol (staging, publication, commit marker)
 src/restore.ts      whole-version / single-file restore, verified range reads
 src/gc.ts           delete and mark-and-sweep collection
 src/fsutil.ts       durable atomic writes, locking, stale-lock recovery
 src/account.ts      repository-payload read accounting for the suite
 src/cli.ts          command-line interface and exit codes
-test/acceptance.ts  the self-contained acceptance suite
+test/acceptance.ts        the self-contained acceptance suite
+test/online-acceptance.ts online-compaction suite (normal + SIGKILL scenarios)
 test/fixture.ts     deterministic incompressible fixture generator
 ```
+
+## Online-compaction suite
+
+`npm run online` (`test/online-acceptance.ts`) builds two 16 MiB
+incompressible maps (the second scatters rewrites across half the bytes) and
+runs two independent scenarios through fresh CLI processes:
+
+- **N — normal:** arm a pause, start compaction, and while it is parked have
+  another process delete the old version and save a new one that brings back
+  256 KiB the old version alone held; both return receipts, then resume to
+  completion.
+- **A — abort:** same setup, but after the two receipts the packer is
+  SIGKILLed. A brand-new process must still range-read and fully restore the
+  two retained versions, the deleted version must stay gone, and a further
+  fresh process resumes compaction to completion.
+
+Both scenarios assert the final repository has **at most 64 regular files**
+and **at most 18 MiB**, no loose segments, byte-identical restores, verified
+range reads, retention of the re-introduced 256 KiB and physical removal of
+the deleted version's unique bytes. `npm run test:all` runs both suites in
+well under 80 seconds.

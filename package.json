@@ -11,7 +11,9 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "accept": "npm run build && node dist/test/acceptance.js",
-    "test": "npm run accept"
+    "online": "npm run build && node dist/test/online-acceptance.js",
+    "test:all": "npm run build && node dist/test/acceptance.js && node dist/test/online-acceptance.js",
+    "test": "npm run test:all"
   },
   "engines": {
     "node": ">=20"

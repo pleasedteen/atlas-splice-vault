@@ -5,12 +5,15 @@
  *   repo/
  *     FORMAT                       format marker (JSON) + version
  *     data/<id>.seg                immutable content-addressed segment payloads
+ *     packs/pack-<gen>-<seq>.pak   packed volumes (many segments per file)
+ *     packs/pack-<gen>-<seq>.idx   volume index: id -> (offset, length)
  *     manifests/<version>.mft      immutable, checksummed version manifest
  *     manifests/<version>.tab      immutable, checksummed segment table
  *     state/committed/<version>/   published versions; presence == committed
  *     state/version-next           monotonic version allocator
  *     state/leases/<token>.json    committed save records (informational)
  *     state/locks/                 writer / collector advisory locks
+ *     state/compact/               online-compaction journal + control files
  *     tmp/<token>/                 private staging, never referenced directly
  *
  * Commit protocol (crash-safe):
@@ -58,6 +61,7 @@ import { RepoError, CorruptMetadataError } from './errors';
 import { atomicWrite, atomicWriteJson, ensureDir } from './fsutil';
 import { segmentId } from './chunker';
 import { accountPayloadRead } from './account';
+import { PackStore } from './pack';
 
 export const FORMAT_VERSION = 1;
 
@@ -359,9 +363,12 @@ function decodeRecords(buf: Buffer): ChunkRef[] {
 
 export class Repository {
   readonly root: string;
+  /** Packed-volume storage; lazily populated index of segments -> volumes. */
+  readonly packs: PackStore;
 
   private constructor(root: string) {
     this.root = root;
+    this.packs = new PackStore(root);
   }
 
   static open(root: string): Repository {
@@ -396,10 +403,12 @@ export class Repository {
     if (existsSync(marker)) return Repository.open(root);
     for (const p of [
       'data',
+      'packs',
       'manifests',
       'state/committed',
       'state/leases',
       'state/locks',
+      'state/compact',
       'tmp',
     ]) {
       ensureDir(join(root, p));
@@ -437,22 +446,34 @@ export class Repository {
 
   // -- objects ------------------------------------------------------------
 
+  /**
+   * Whether a segment is already stored, either as a loose object under
+   * data/ or inside a published packed volume. Save uses this to avoid
+   * re-writing a segment that compaction has already packed.
+   */
   hasSegment(id: string): boolean {
-    return existsSync(this.segmentObjectPath(id));
+    return existsSync(this.segmentObjectPath(id)) || this.packs.has(id);
   }
 
   /**
-   * Read one segment and verify its digest. `expectedLength`, when supplied,
-   * is checked first so a truncated or replaced object is rejected even
-   * before hashing. Every byte read is charged to the process read account.
+   * Read one segment and verify its digest. The bytes come from a loose
+   * object if present, otherwise from a positioned read inside the volume
+   * named by a pack index. `expectedLength`, when supplied, is checked first
+   * so a truncated or replaced object is rejected even before hashing. Every
+   * byte read is charged to the process read account.
    */
   readSegment(id: string, expectedLength?: number): Buffer {
-    const path = this.segmentObjectPath(id);
     let data: Buffer;
-    try {
-      data = readFileSync(path);
-    } catch {
-      throw new RepoError('CORRUPT', `segment ${id} is missing`, { segment: id, file: path });
+    if (existsSync(this.segmentObjectPath(id))) {
+      try {
+        data = readFileSync(this.segmentObjectPath(id));
+      } catch {
+        throw new RepoError('CORRUPT', `segment ${id} is missing`, { segment: id });
+      }
+    } else {
+      // Packed path: the volume index supplies offset/length; a missing or
+      // damaged volume is reported like any other corrupt segment.
+      data = this.packs.readSegment(id);
     }
     accountPayloadRead(data.length);
     verifySegmentBytes(id, data, expectedLength);
@@ -683,11 +704,11 @@ export class Repository {
     return names.filter((n) => SEGMENT_FILE_RE.test(n)).map((n) => n.slice(0, -4));
   }
 
-  /** Total persistent bytes: segment payload plus every metadata file. */
+  /** Total persistent bytes: loose segments, packed volumes and metadata. */
   persistedBytes(): ByteAccounting {
     let segments = 0;
     let metadata = 0;
-    const walk = (dir: string, isData: boolean): void => {
+    const walk = (dir: string, bucket: 'data' | 'meta'): void => {
       let entries;
       try {
         entries = readdirSync(dir, { withFileTypes: true });
@@ -696,7 +717,7 @@ export class Repository {
       }
       for (const e of entries) {
         const p = join(dir, e.name);
-        if (e.isDirectory()) walk(p, isData);
+        if (e.isDirectory()) walk(p, bucket);
         else if (e.isFile()) {
           let size = 0;
           try {
@@ -704,17 +725,20 @@ export class Repository {
           } catch {
             continue;
           }
-          if (isData) segments += size;
+          if (bucket === 'data') segments += size;
           else metadata += size;
         }
       }
     };
-    walk(join(this.root, 'data'), true);
+    // data/ holds loose segments; packs/ holds volumes plus their indexes.
+    // Both count toward the payload budget the acceptance suite measures.
+    walk(join(this.root, 'data'), 'data');
+    walk(join(this.root, 'packs'), 'data');
     for (const e of readdirSync(this.root, { withFileTypes: true })) {
       const p = join(this.root, e.name);
       if (e.isDirectory()) {
-        if (e.name === 'data') continue;
-        walk(p, false);
+        if (e.name === 'data' || e.name === 'packs') continue;
+        walk(p, 'meta');
       } else if (e.isFile()) {
         metadata += statSync(p).size;
       }
@@ -737,6 +761,11 @@ export class Repository {
   collect(): { removedSegments: number; removedBytes: number; removedManifests: number } {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     return (require('./gc') as typeof import('./gc')).collectGarbage(this);
+  }
+
+  compact() {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    return (require('./compact') as typeof import('./compact')).runCompaction(this);
   }
 }
 

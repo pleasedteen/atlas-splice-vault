@@ -13,6 +13,13 @@ import { Repository } from './repository';
 import { restoreVersion, restoreFile, readRange, verifyVersion } from './restore';
 import { saveSnapshot } from './save';
 import { deleteVersion, collectGarbage } from './gc';
+import {
+  runCompaction,
+  requestPause,
+  requestResume,
+  requestStop,
+  compactStatus,
+} from './compact';
 import { RepoError, isRepoError, EXIT_CODES } from './errors';
 import { flushAccounting } from './account';
 
@@ -43,6 +50,9 @@ Commands:
   delete --repo <dir> --version <v>          mark a version deleted
   collect --repo <dir>                       reclaim data unused by retained versions
   gc     --repo <dir>                        alias for delete+collect (needs --version)
+  compact --repo <dir> [--pause|--resume|--stop|--status]
+                                             online pack into volume files (batched,
+                                             pausable, crash-safe, resumable)
   stats  --repo <dir>                        persisted byte accounting
 
 Options:
@@ -60,7 +70,8 @@ function parseArgs(argv: string[]): { cmd: string; opts: Record<string, string |
     const a = argv[i]!;
     if (a.startsWith('--')) {
       const key = a.slice(2);
-      if (key === 'json' || key === 'raw' || key === 'overwrite' || key === 'help') {
+      if (key === 'json' || key === 'raw' || key === 'overwrite' || key === 'help' ||
+          key === 'pause' || key === 'resume' || key === 'stop' || key === 'status') {
         opts[key] = true;
         i += 1;
         continue;
@@ -223,6 +234,35 @@ function main(argv: string[]): number {
       print({ ...r, deleted, ok: true });
       return 0;
     }
+    case 'compact': {
+      const repo = openRepo(opts);
+      const mode = opts['status'] ? 'status'
+        : opts['pause'] ? 'pause'
+        : opts['resume'] ? 'resume'
+        : opts['stop'] ? 'stop'
+        : 'run';
+      const countFlags = ['pause', 'resume', 'stop', 'status'].filter((k) => opts[k] === true).length;
+      if (countFlags > 1) throw new RepoError('USAGE', 'compact accepts at most one of --pause/--resume/--stop/--status');
+      if (mode === 'pause') {
+        print({ ...requestPause(repo) });
+        return 0;
+      }
+      if (mode === 'resume') {
+        print({ ...requestResume(repo) });
+        return 0;
+      }
+      if (mode === 'stop') {
+        print({ ...requestStop(repo) });
+        return 0;
+      }
+      if (mode === 'status') {
+        print({ ok: true, ...compactStatus(repo) });
+        return 0;
+      }
+      const r = runCompaction(repo);
+      print({ ok: true, ...r });
+      return r.status === 'completed' ? 0 : 0;
+    }
     case 'stats': {
       const repo = openRepo(opts);
       const b = repo.persistedBytes();
@@ -230,7 +270,9 @@ function main(argv: string[]): number {
         ok: true,
         ...b,
         versions: repo.listVersions(),
-        segments: repo.listAllSegments().length,
+        looseSegments: repo.listAllSegments().length,
+        packVolumes: repo.packs.volumeCount(),
+        packVolumeBytes: repo.packs.volumeBytes(),
       });
       return 0;
     }
