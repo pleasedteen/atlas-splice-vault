@@ -18,6 +18,9 @@ database. Node.js ≥ 20 and TypeScript are the only requirements.
 - **read** — read a verified byte range of one file of one version.
 - **delete / collect** — remove old versions and reclaim data that the
   retained versions no longer reference.
+- **compact** — in-place background compaction: pack the thousands of loose
+  segment files into a handful of immutable pack files (≤128 regular files
+  for the 24-version fixture) without taking any version offline.
 - **verify / stats / show** — integrity sweep, byte accounting, manifest view.
 
 ## Install and run the acceptance suite
@@ -62,6 +65,14 @@ node dist/src/cli.js delete --repo ./repo --version v3
 node dist/src/cli.js collect --repo ./repo
 # or both at once
 node dist/src/cli.js gc --repo ./repo --version v3
+
+# in-place background compaction: relocate loose segments into pack files.
+# save/delete/read keep working while this runs; it never takes a version
+# offline. SIGSTOP freezes it (SIGCONT resumes), SIGTERM stops at a batch
+# boundary, and state/compact.pause makes it wait while that file exists.
+node dist/src/cli.js compact --repo ./repo
+# tune for tests / small batches:
+node dist/src/cli.js compact --repo ./repo --max-batches 1 --pack-bytes 262144
 
 # integrity sweep and size accounting
 node dist/src/cli.js verify --repo ./repo --version v7
@@ -129,6 +140,11 @@ OS processes and checks:
    previously committed version restorable and makes no partial version
    visible; a collect killed mid-sweep likewise leaves all committed
    versions restorable.
+9. **Background compaction (F1–F8)**: a compaction frozen mid-run still lets
+   another process delete a version, save a reuse build and read 32 KiB back
+   within three seconds; after `SIGKILL`, every retained version restores,
+   the deleted version stays gone, and resuming compaction converges the
+   repository to at most 128 regular files.
 
 ## How it works
 
@@ -191,6 +207,42 @@ all remaining committed versions and unlinks everything else. Save and collect
 take the same `writer` lock for their critical sections, so an interleaved
 cleanup can never sweep an object a live or newly committed version needs.
 
+### In-place background compaction and pack files
+
+A long version chain stores each chunk as its own `data/<id>.seg` file: the
+24-version fixture holds ~2000 such files even though only ~18 MiB is live.
+`compact` relocates those loose, immutable segments into a small number of
+**pack files**, entirely inside the same repository — nothing is copied out
+and no version is ever taken offline:
+
+- `data/pack-<token>.pack` — concatenated segment payloads.
+- `data/pack-<token>.idx` — a fixed-width index (`magic`, entry count, then
+  `id | offset | length` triples) so one segment is served by a positioned
+  read rather than loading the whole pack.
+
+Packs and indexes are immutable once published (durable two-step rename,
+index last). Compaction takes only the `collector` lock, never the `writer`
+lock, so saves, deletes and reads proceed concurrently. It works in batches;
+each batch — verify, append to a staged pack, publish pack+index, unlink the
+loose copies — is an independent commit point. A `SIGKILL` at any instant
+leaves a fully readable store, and the next invocation sweeps debris and
+finishes the job.
+
+Reads prefer a loose segment and fall back to the pack catalog. If a reader
+races the unlink of a loose file it gets `ENOENT`, reloads the catalog and
+serves the identical, content-verified bytes from the pack; an already-open
+file keeps its inode until the read finishes. The relocation is strictly
+non-destructive and idempotent, which is why a converged store stays at the
+file cap and re-running `compact` does no work. Dead bytes inside a pack add
+no files; `collect` reclaims a pack once no committed version references it.
+
+The suite's F section drives this end to end: it freezes a compaction
+mid-run, deletes a version from another process, saves a new build that
+reuses a retained version's chunks and reads 32 KiB back in well under three
+seconds, then `SIGKILL`s the compaction. Every retained version still
+restores, the deleted version stays gone, and resuming compaction converges
+the whole repository to at most 128 regular files.
+
 ### Why the 80 MiB budget is met
 
 Only the first version stores 16 MiB. Each edit invalidates the chunks it
@@ -203,13 +255,15 @@ additional payload is a little over 1 MiB, and per-version metadata (manifest
 
 ```
 src/chunker.ts      content-defined chunking, span/group digests, table rows
-src/repository.ts   layout, manifest format, segment I/O, version allocation
+src/repository.ts   layout, manifest format, segment I/O (loose + pack reads)
+src/pack.ts         immutable pack files, pack index format and catalog
+src/compact.ts      in-place background compaction runner (batches, signals)
 src/save.ts         commit protocol (staging, publication, commit marker)
 src/restore.ts      whole-version / single-file restore, verified range reads
-src/gc.ts           delete and mark-and-sweep collection
+src/gc.ts           delete, mark-and-sweep collection, dead-pack reclamation
 src/fsutil.ts       durable atomic writes, locking, stale-lock recovery
 src/account.ts      repository-payload read accounting for the suite
 src/cli.ts          command-line interface and exit codes
-test/acceptance.ts  the self-contained acceptance suite
+test/acceptance.ts  the self-contained acceptance suite (sections A–F)
 test/fixture.ts     deterministic incompressible fixture generator
 ```

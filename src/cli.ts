@@ -13,6 +13,7 @@ import { Repository } from './repository';
 import { restoreVersion, restoreFile, readRange, verifyVersion } from './restore';
 import { saveSnapshot } from './save';
 import { deleteVersion, collectGarbage } from './gc';
+import { compactRepository, compactPauseFileName } from './compact';
 import { RepoError, isRepoError, EXIT_CODES } from './errors';
 import { flushAccounting } from './account';
 
@@ -42,13 +43,25 @@ Commands:
   verify --repo <dir> --version <v>          verify all payload bytes of a version
   delete --repo <dir> --version <v>          mark a version deleted
   collect --repo <dir>                       reclaim data unused by retained versions
+  compact --repo <dir>                       in-place background compaction into pack files
+                                             [--max-batches <n>] [--pack-bytes <n>]
   gc     --repo <dir>                        alias for delete+collect (needs --version)
   stats  --repo <dir>                        persisted byte accounting
 
 Options:
-  --json        machine-readable JSON (default)
-  --raw         for read: write the bytes themselves to --out/stdout
-  --overwrite   for restore: allow a non-empty target directory
+  --json            machine-readable JSON (default)
+  --raw             for read: write the bytes themselves to --out/stdout
+  --overwrite       for restore: allow a non-empty target directory
+
+Background compaction
+  'compact' packs loose segment files into a small number of immutable pack
+  files inside the same repository, without taking any version offline. It
+  does not block save/delete/read; only another 'collect' or 'compact' waits.
+  SIGSTOP/SIGTSTP freeze the process (SIGCONT resumes); SIGTERM or SIGINT
+  stops cleanly at a batch boundary. A pause flag file at
+  state/${compactPauseFileName} makes the process wait between batches while
+  it exists. A killed run leaves only swept debris and the next invocation
+  resumes the work.
 `;
 
 function parseArgs(argv: string[]): { cmd: string; opts: Record<string, string | boolean> } {
@@ -210,6 +223,19 @@ function main(argv: string[]): number {
       const repo = openRepo(opts);
       const r = collectGarbage(repo);
       print({ ok: true, ...r });
+      return 0;
+    }
+    case 'compact': {
+      const repo = openRepo(opts);
+      const compactOpts: Parameters<typeof compactRepository>[1] = {};
+      if (typeof opts['max-batches'] === 'string') {
+        compactOpts.maxBatches = parseI64(opts['max-batches'] as string, 'max-batches');
+      }
+      if (typeof opts['pack-bytes'] === 'string') {
+        compactOpts.packBytes = parseI64(opts['pack-bytes'] as string, 'pack-bytes');
+      }
+      const r = compactRepository(repo, compactOpts);
+      print({ ...r, ok: true });
       return 0;
     }
     case 'gc': {

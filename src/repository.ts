@@ -58,6 +58,7 @@ import { RepoError, CorruptMetadataError } from './errors';
 import { atomicWrite, atomicWriteJson, ensureDir } from './fsutil';
 import { segmentId } from './chunker';
 import { accountPayloadRead } from './account';
+import { PackCatalog } from './pack';
 
 export const FORMAT_VERSION = 1;
 
@@ -359,9 +360,12 @@ function decodeRecords(buf: Buffer): ChunkRef[] {
 
 export class Repository {
   readonly root: string;
+  /** Lazily-loaded view of the published pack indexes (created in `open`). */
+  private readonly catalog: PackCatalog;
 
   private constructor(root: string) {
     this.root = root;
+    this.catalog = new PackCatalog(join(root, 'data'));
   }
 
   static open(root: string): Repository {
@@ -437,24 +441,50 @@ export class Repository {
 
   // -- objects ------------------------------------------------------------
 
+  /** Access the pack catalog (compaction and GC use it directly). */
+  packs(): PackCatalog {
+    return this.catalog;
+  }
+
   hasSegment(id: string): boolean {
-    return existsSync(this.segmentObjectPath(id));
+    if (existsSync(this.segmentObjectPath(id))) return true;
+    return this.catalog.locate(id) !== undefined;
+  }
+
+  /** Size of a loose segment file on disk; throws if it is not loose. */
+  segmentSize(id: string): number {
+    return statSync(this.segmentObjectPath(id)).size;
   }
 
   /**
    * Read one segment and verify its digest. `expectedLength`, when supplied,
    * is checked first so a truncated or replaced object is rejected even
    * before hashing. Every byte read is charged to the process read account.
+   *
+   * Loose `data/<id>.seg` files are preferred; when a background compaction
+   * has absorbed one into a pack, the catalog resolves its position and the
+   * bytes come from a positioned pack read. A loose lookup that races an
+   * unlink (ENOENT) triggers one catalog reload and a single retry, so a
+   * reader never observes a segment disappearing mid-operation.
    */
   readSegment(id: string, expectedLength?: number): Buffer {
-    const path = this.segmentObjectPath(id);
-    let data: Buffer;
+    const loosePath = this.segmentObjectPath(id);
     try {
-      data = readFileSync(path);
-    } catch {
-      throw new RepoError('CORRUPT', `segment ${id} is missing`, { segment: id, file: path });
+      const data = readFileSync(loosePath);
+      accountPayloadRead(data.length);
+      verifySegmentBytes(id, data, expectedLength);
+      return data;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') throw e;
     }
-    accountPayloadRead(data.length);
+    // The loose copy is gone (or was never written): consult the packs.
+    this.catalog.reload();
+    const loc = this.catalog.locate(id);
+    if (!loc) {
+      throw new RepoError('CORRUPT', `segment ${id} is missing`, { segment: id, file: loosePath });
+    }
+    const data = this.catalog.readAt(loc);
     verifySegmentBytes(id, data, expectedLength);
     return data;
   }
@@ -673,14 +703,22 @@ export class Repository {
     return reachable;
   }
 
-  listAllSegments(): string[] {
+  /** Loose, not-yet-packed segment ids in deterministic order. */
+  listLooseSegments(): string[] {
     let names: string[];
     try {
       names = readdirSync(join(this.root, 'data'));
     } catch {
       return [];
     }
-    return names.filter((n) => SEGMENT_FILE_RE.test(n)).map((n) => n.slice(0, -4));
+    return names.filter((n) => SEGMENT_FILE_RE.test(n)).map((n) => n.slice(0, -4)).sort();
+  }
+
+  /** Every segment id the store can serve: loose files plus packed entries. */
+  listAllSegments(): string[] {
+    const all = new Set(this.listLooseSegments());
+    for (const id of this.catalog.packedIds()) all.add(id);
+    return [...all].sort();
   }
 
   /** Total persistent bytes: segment payload plus every metadata file. */

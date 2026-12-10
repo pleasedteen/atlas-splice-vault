@@ -576,6 +576,230 @@ async function main(): Promise<void> {
   );
 
   // -----------------------------------------------------------------------
+  // F. In-place background compaction (pack files, <=128 regular files)
+  // -----------------------------------------------------------------------
+  section('F. background compaction packs the store without taking versions offline');
+
+  // F0: the uncompacted fixture really does carry thousands of files, so the
+  // <=128 target below is meaningful rather than trivially satisfied.
+  const filesBeforeCompact = treeBytes(repo).files;
+  assert(
+    'F0',
+    'uncompacted repository holds well over 128 files',
+    filesBeforeCompact > 128,
+    `${filesBeforeCompact} regular files`,
+  );
+
+  // F1: a batch-limited run stops with work remaining and leaves a mix of
+  // packs and loose segments, proving compaction is resumable in steps.
+  const partial = runCli(['compact', '--repo', repo, '--max-batches', '1', '--pack-bytes', '262144']);
+  assert(
+    'F1',
+    'batch-limited compaction is partial and reports incomplete',
+    partial.code === 0 && partial.json?.complete === false && partial.json?.batches === 1,
+    partial.json ? JSON.stringify(partial.json) : partial.stderr,
+  );
+
+  // F2: start a full compaction in the background and freeze it mid-run with
+  // SIGSTOP while both packs and loose files are present.
+  const dataDir = join(repo, 'data');
+  const packsAtStart = readdirSync(dataDir).filter((n) => n.endsWith('.pack')).length;
+  const compactJob = spawnCli(['compact', '--repo', repo, '--pack-bytes', '262144']);
+  const froze = await waitFor(() => {
+    try {
+      const packs = readdirSync(dataDir).filter((n) => n.endsWith('.pack')).length;
+      const loose = readdirSync(dataDir).filter((n) => n.endsWith('.seg')).length;
+      return packs > packsAtStart && loose > 0;
+    } catch {
+      return false;
+    }
+  }, 10_000, 5);
+  compactJob.child.kill('SIGSTOP');
+  // Give the kernel a moment to actually stop the process, then confirm it is
+  // neither exited nor making progress while stopped.
+  await new Promise((r) => setTimeout(r, 200));
+  const stoppedState = readFileSync(`/proc/${compactJob.child.pid}/stat`, 'utf8')
+    .split(')')[1]!
+    .trim()
+    .split(' ')[0];
+  assert(
+    'F2',
+    'compaction freezes mid-run on SIGSTOP',
+    froze && compactJob.child.exitCode === null && stoppedState === 'T',
+    `caught=${froze} state=${stoppedState}`,
+  );
+
+  // F3: while frozen, another process deletes a version. The version must be
+  // gone immediately; compaction holds only the collector lock, never writer.
+  const listBeforeF3: string[] = (runCli(['list', '--repo', repo]).json?.versions ?? []).map(
+    (x: any) => x.version,
+  );
+  const deleteTarget = listBeforeF3[0]!;
+  const frozenDelete = runCli(['delete', '--repo', repo, '--version', deleteTarget]);
+  assert(
+    'F3',
+    'a version can be deleted while compaction is frozen',
+    frozenDelete.code === 0 && frozenDelete.json?.deleted === true,
+    `deleted ${deleteTarget}`,
+  );
+
+  // F4: save a new build that reuses a large prefix of a retained version, so
+  // most of its chunks already exist (packed or loose), then read 32 KiB back
+  // from a fresh process within the 3-second budget.
+  const reuseDir = join(root, 'f-reuse-src');
+  mkdirSync(reuseDir, { recursive: true });
+  // Reuse the last full version's bytes verbatim: every chunk is content-
+  // identical to an existing one, exercising the "reuse part of a version"
+  // path against both packed and loose storage.
+  writeFileSync(join(reuseDir, 'artifact.bin'), chain[chain.length - 1]!);
+  const reuseSave = runCli(['save', '--repo', repo, '--source', reuseDir]);
+  const newVersion: string = reuseSave.json?.version;
+  assert(
+    'F4a',
+    'reuse build saves while compaction is frozen',
+    reuseSave.code === 0 && typeof newVersion === 'string',
+    reuseSave.stderr || `version ${newVersion}`,
+  );
+  const reuseProbe = join(root, 'f-range.bin');
+  const readStart = Date.now();
+  const reuseRead = runCli([
+    'read',
+    '--repo',
+    repo,
+    '--version',
+    newVersion,
+    '--path',
+    'artifact.bin',
+    '--offset',
+    '8388608',
+    '--length',
+    '32768',
+    '--raw',
+    '--out',
+    reuseProbe,
+  ]);
+  const readMs = Date.now() - readStart;
+  let reuseReadOk = reuseRead.code === 0;
+  if (reuseReadOk) {
+    const want = chain[chain.length - 1]!.subarray(8_388_608, 8_388_608 + 32_768);
+    reuseReadOk = sha256Buf(readFileSync(reuseProbe)) === sha256Buf(want);
+  }
+  assert('F4b', 'new version 32 KiB reads back correctly from a fresh process', reuseReadOk,
+    reuseReadOk ? 'bytes verified' : `read exit=${reuseRead.code}`);
+  assert('F4c', 'the read-back completes within 3 seconds', readMs < 3000, `${readMs} ms`);
+
+  // F5: hard-kill the frozen compaction. Every retained version must still
+  // restore and the deleted version must stay absent.
+  compactJob.child.kill('SIGKILL');
+  await compactJob.exited;
+  const afterKill: string[] = (runCli(['list', '--repo', repo]).json?.versions ?? []).map(
+    (x: any) => x.version,
+  );
+  assert('F5a', 'deleted version stays gone after the kill', !afterKill.includes(deleteTarget),
+    afterKill.includes(deleteTarget) ? `${deleteTarget} still listed` : `${deleteTarget} absent`);
+  assert('F5b', 'new reuse version is committed and listed', afterKill.includes(newVersion),
+    afterKill.includes(newVersion) ? `${newVersion} listed` : `${newVersion} missing`);
+  let postKillRestoreOk = true;
+  let postKillDetail = '';
+  for (const v of afterKill) {
+    const out = join(root, `f-keep-${v}`);
+    rmSync(out, { recursive: true, force: true });
+    const r = runCli(['restore', '--repo', repo, '--version', v, '--target', out]);
+    if (r.code !== 0) {
+      postKillRestoreOk = false;
+      postKillDetail = `${v} failed: ${r.code}`;
+      break;
+    }
+  }
+  assert(
+    'F5c',
+    'every retained version restores after compaction is SIGKILLed',
+    postKillRestoreOk,
+    postKillDetail || `${afterKill.length} versions`,
+  );
+
+  // F6: resume compaction to completion. The data directory must converge to
+  // pack files plus bounded metadata, i.e. at most 128 regular files total.
+  const resumeCompact = runCli(['compact', '--repo', repo]);
+  const resumeLoose = readdirSync(dataDir).filter((n) => n.endsWith('.seg')).length;
+  assert(
+    'F6a',
+    'resumed compaction finishes with no loose segments',
+    resumeCompact.code === 0 && resumeCompact.json?.complete === true && resumeLoose === 0,
+    resumeCompact.json ? JSON.stringify(resumeCompact.json) : resumeCompact.stderr,
+  );
+  const filesAfterCompact = treeBytes(repo).files;
+  assert(
+    'F6b',
+    'compacted repository has at most 128 regular files',
+    filesAfterCompact <= 128,
+    `${filesAfterCompact} files (was ${filesBeforeCompact})`,
+  );
+
+  // F7: on a fully packed store every version still restores and a 32 KiB
+  // range stays within the per-read payload budget.
+  let packedRestoreOk = true;
+  for (const v of afterKill) {
+    const out = join(root, `f-final-${v}`);
+    rmSync(out, { recursive: true, force: true });
+    const r = runCli(['restore', '--repo', repo, '--version', v, '--target', out]);
+    if (r.code !== 0) {
+      packedRestoreOk = false;
+      break;
+    }
+  }
+  assert('F7a', 'all versions restore from the fully packed store', packedRestoreOk,
+    packedRestoreOk ? `${afterKill.length} versions` : 'a restore failed');
+  const fAcct = join(root, 'f-account.txt');
+  rmSync(fAcct, { force: true });
+  const packedRange = runCli(
+    [
+      'read',
+      '--repo',
+      repo,
+      '--version',
+      newVersion,
+      '--path',
+      'artifact.bin',
+      '--offset',
+      '8388608',
+      '--length',
+      '32768',
+      '--raw',
+      '--out',
+      join(root, 'f-packed-range.bin'),
+    ],
+    { readAccount: fAcct },
+  );
+  const packedAccounted = readAccount(fAcct);
+  assert(
+    'F7b',
+    'packed-store range read stays under 512 KiB payload',
+    packedRange.code === 0 && packedAccounted <= 512 * 1024,
+    `${packedAccounted} bytes`,
+  );
+
+  // F8: compaction is idempotent: a second run on a converged store does no
+  // work and the file cap still holds. Collect afterwards keeps the cap too.
+  const secondCompact = runCli(['compact', '--repo', repo]);
+  assert(
+    'F8a',
+    're-running compaction on a converged store is a no-op',
+    secondCompact.code === 0 && secondCompact.json?.complete === true &&
+      secondCompact.json?.packsCreated === 0,
+    JSON.stringify(secondCompact.json),
+  );
+  const finalCollect = runCli(['collect', '--repo', repo]);
+  assert('F8b', 'collect succeeds on a packed store', finalCollect.code === 0,
+    `exit=${finalCollect.code}`);
+  assert(
+    'F8c',
+    'file count remains at most 128 after collect',
+    treeBytes(repo).files <= 128,
+    `${treeBytes(repo).files} files`,
+  );
+
+  // -----------------------------------------------------------------------
   // Summary
   // -----------------------------------------------------------------------
   const ctx = { root, repo, editLog, maxAccounted };
