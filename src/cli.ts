@@ -42,6 +42,7 @@ Commands:
   verify --repo <dir> --version <v>          verify all payload bytes of a version
   delete --repo <dir> --version <v>          mark a version deleted
   collect --repo <dir>                       reclaim data unused by retained versions
+  compact --repo <dir>                       fold segments into packs; shrink file count
   gc     --repo <dir>                        alias for delete+collect (needs --version)
   stats  --repo <dir>                        persisted byte accounting
 
@@ -209,6 +210,12 @@ function main(argv: string[]): number {
     case 'collect': {
       const repo = openRepo(opts);
       const r = collectGarbage(repo);
+      print({ ok: true, ...r });
+      return 0;
+    }
+    case 'compact': {
+      const repo = openRepo(opts);
+      const r = repo.compact();
       print({ ok: true, ...r });
       return 0;
     }

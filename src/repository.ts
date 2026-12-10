@@ -5,6 +5,11 @@
  *   repo/
  *     FORMAT                       format marker (JSON) + version
  *     data/<id>.seg                immutable content-addressed segment payloads
+ *                                  (loose objects not yet packed; also a
+ *                                  read-time fallback for an id the pack
+ *                                  index does not mention)
+ *     packs/<name>.pack            immutable concatenations of reachable segments
+ *     packs/index                  atomic segment -> (pack, offset, length) map
  *     manifests/<version>.mft      immutable, checksummed version manifest
  *     manifests/<version>.tab      immutable, checksummed segment table
  *     state/committed/<version>/   published versions; presence == committed
@@ -58,6 +63,7 @@ import { RepoError, CorruptMetadataError } from './errors';
 import { atomicWrite, atomicWriteJson, ensureDir } from './fsutil';
 import { segmentId } from './chunker';
 import { accountPayloadRead } from './account';
+import { PackIndex, parsePackIndex } from './pack';
 
 export const FORMAT_VERSION = 1;
 
@@ -359,6 +365,8 @@ function decodeRecords(buf: Buffer): ChunkRef[] {
 
 export class Repository {
   readonly root: string;
+  /** undefined: not yet loaded; null: no pack index exists. */
+  private packIndexCache: PackIndex | null | undefined = undefined;
 
   private constructor(root: string) {
     this.root = root;
@@ -396,6 +404,7 @@ export class Repository {
     if (existsSync(marker)) return Repository.open(root);
     for (const p of [
       'data',
+      'packs',
       'manifests',
       'state/committed',
       'state/leases',
@@ -412,6 +421,15 @@ export class Repository {
 
   segmentObjectPath(id: string): string {
     return join(this.root, 'data', `${id}.seg`);
+  }
+  packDir(): string {
+    return join(this.root, 'packs');
+  }
+  packFilePath(name: string): string {
+    return join(this.root, 'packs', name);
+  }
+  packIndexPath(): string {
+    return join(this.root, 'packs', 'index');
   }
   manifestObjectPath(version: string): string {
     return join(this.root, 'manifests', `${version}.mft`);
@@ -437,7 +455,34 @@ export class Repository {
 
   // -- objects ------------------------------------------------------------
 
+  /**
+   * Load the pack index once per process. Returns null when the repository has
+   * never been compacted. A missing index is not an error — it simply means
+   * every segment still lives in data/. A *present but unreadable* index is
+   * metadata corruption: silently ignoring it could mask lost versions.
+   */
+  packIndex(): PackIndex | null {
+    if (this.packIndexCache !== undefined) return this.packIndexCache;
+    const path = this.packIndexPath();
+    let buf: Buffer;
+    try {
+      buf = readFileSync(path);
+    } catch {
+      this.packIndexCache = null;
+      return null;
+    }
+    accountPayloadRead(buf.length);
+    this.packIndexCache = parsePackIndex(buf, path);
+    return this.packIndexCache;
+  }
+
+  /** Discard the cached index; used after compaction publishes a new one. */
+  invalidatePackIndex(): void {
+    this.packIndexCache = undefined;
+  }
+
   hasSegment(id: string): boolean {
+    if (this.packIndex()?.segments.has(id)) return true;
     return existsSync(this.segmentObjectPath(id));
   }
 
@@ -445,8 +490,44 @@ export class Repository {
    * Read one segment and verify its digest. `expectedLength`, when supplied,
    * is checked first so a truncated or replaced object is rejected even
    * before hashing. Every byte read is charged to the process read account.
+   *
+   * Segments are resolved through the pack index first and fall back to a
+   * loose `<id>.seg`. A positioned read keeps a packed read from loading the
+   * whole pack file.
    */
   readSegment(id: string, expectedLength?: number): Buffer {
+    let entry = this.packIndex()?.segments.get(id);
+    if (entry) {
+      let data: Buffer;
+      try {
+        data = readFileRange(this.packFilePath(entry.pack), entry.offset, entry.length);
+      } catch {
+        // The pack we cached may have been superseded and unlinked (a
+        // concurrent compaction). Reload the index once — a stale in-memory
+        // copy is the expected cause, and the new index points at the pack
+        // that actually holds the bytes.
+        this.invalidatePackIndex();
+        const fresh = this.packIndex()?.segments.get(id);
+        if (!fresh || fresh.pack === entry.pack) {
+          throw new RepoError('CORRUPT', `segment ${id} is missing from pack ${entry.pack}`, {
+            segment: id,
+            file: this.packFilePath(entry.pack),
+          });
+        }
+        try {
+          data = readFileRange(this.packFilePath(fresh.pack), fresh.offset, fresh.length);
+          entry = fresh;
+        } catch {
+          throw new RepoError('CORRUPT', `segment ${id} is missing from pack ${fresh.pack}`, {
+            segment: id,
+            file: this.packFilePath(fresh.pack),
+          });
+        }
+      }
+      accountPayloadRead(data.length);
+      verifySegmentBytes(id, data, expectedLength);
+      return data;
+    }
     const path = this.segmentObjectPath(id);
     let data: Buffer;
     try {
@@ -737,6 +818,11 @@ export class Repository {
   collect(): { removedSegments: number; removedBytes: number; removedManifests: number } {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     return (require('./gc') as typeof import('./gc')).collectGarbage(this);
+  }
+
+  compact(): import('./compact').CompactResult {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    return (require('./compact') as typeof import('./compact')).compactRepository(this);
   }
 }
 
